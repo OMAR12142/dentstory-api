@@ -63,6 +63,15 @@ const publishedCaseSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    cardStyle: {
+      type: String,
+      enum: ['inherit', 'classic', 'surgical-filmstrip', 'radiograph-split', 'clinical-signature'],
+      default: 'inherit',
+    },
+    stepLabels: {
+      type: [String],
+      default: [],
+    },
   },
   { _id: true }
 );
@@ -92,6 +101,11 @@ const portfolioSchema = new mongoose.Schema(
     coverTheme: {
       type: String,
       default: 'clinical-blue',
+    },
+    showcaseStyle: {
+      type: String,
+      enum: ['classic', 'surgical-filmstrip', 'radiograph-split', 'clinical-signature'],
+      default: 'classic',
     },
     cvUrl: {
       type: String,

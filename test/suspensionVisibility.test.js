@@ -57,12 +57,15 @@ function makePortfolioDoc(data) {
   const cases = (data.publishedCases || []).map((c) => ({
     ...c,
     isFeatured: Boolean(c.isFeatured),
+    cardStyle: c.cardStyle || 'inherit',
+    stepLabels: c.stepLabels || [],
   }));
   cases.id = function (id) {
     return this.find((c) => String(c._id) === String(id)) || null;
   };
   return {
     ...data,
+    showcaseStyle: data.showcaseStyle || 'classic',
     cvUrl: data.cvUrl || '',
     cvFileName: data.cvFileName || '',
     visibility: data.visibility || {
@@ -852,5 +855,108 @@ test('Granular Per-Field Visibility: server-side redaction in getPublicPortfolio
   assert.equal(pubRestored.data.visibility.phone, true);
   assert.equal(pubRestored.data.visibility.cv, true);
   assert.equal(pubRestored.data.visibility.bio, true);
+});
+
+test('Selectable Editorial Clinical Portfolio Styles: updateShowcaseStyle validation, retrieval in getMyPortfolio/getPublicPortfolio, and per-case cardStyle & stepLabels', async () => {
+  seedData();
+
+  const aliceToken = jwt.sign(
+    { id: String(DENTIST_A_ID), email: 'alice@dentstory.test', role: 'dentist' },
+    process.env.ACCESS_TOKEN_SECRET,
+    { expiresIn: '1h' }
+  );
+
+  // 1. Initial getMyPortfolio returns default showcaseStyle 'classic'
+  const initRes = await apiReq('GET', '/api/portfolio/me/portfolio', { token: aliceToken });
+  assert.equal(initRes.status, 200);
+  assert.equal(initRes.data.showcaseStyle, 'classic');
+
+  // 2. Reject invalid showcaseStyle
+  const badRes = await apiReq('PATCH', '/api/portfolio/me/style', {
+    token: aliceToken,
+    body: { showcaseStyle: 'futuristic-cyberpunk' },
+  });
+  assert.equal(badRes.status, 400);
+
+  // 3. Update to valid showcaseStyle ('surgical-filmstrip')
+  const patchRes = await apiReq('PATCH', '/api/portfolio/me/style', {
+    token: aliceToken,
+    body: { showcaseStyle: 'surgical-filmstrip' },
+  });
+  assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.data.showcaseStyle, 'surgical-filmstrip');
+
+  // 4. Verify getMyPortfolio returns updated showcaseStyle
+  const myRes = await apiReq('GET', '/api/portfolio/me/portfolio', { token: aliceToken });
+  assert.equal(myRes.status, 200);
+  assert.equal(myRes.data.showcaseStyle, 'surgical-filmstrip');
+
+  // 5. Verify getPublicPortfolio returns updated showcaseStyle
+  const pubRes = await apiReq('GET', '/api/portfolio/dr-alice-dental');
+  assert.equal(pubRes.status, 200);
+  assert.equal(pubRes.data.showcaseStyle, 'surgical-filmstrip');
+
+  // 6. Test per-case cardStyle & stepLabels in published case
+  const port = portfolios.get(String(DENTIST_A_ID));
+  port.publishedCases[0].cardStyle = 'radiograph-split';
+  port.publishedCases[0].stepLabels = ['01 PRE-OP', '02 SURGERY', '03 RECALL'];
+
+  const pubCaseRes = await apiReq('GET', `/api/portfolio/dr-alice-dental/case/${CASE_A_ID}`);
+  assert.equal(pubCaseRes.status, 200);
+  assert.equal(pubCaseRes.data.showcaseStyle, 'surgical-filmstrip');
+  assert.equal(pubCaseRes.data.case.cardStyle, 'radiograph-split');
+  assert.deepEqual(pubCaseRes.data.case.stepLabels, ['01 PRE-OP', '02 SURGERY', '03 RECALL']);
+});
+
+test('Public portfolio derives categories strictly from actual published cases, deduplicates case-insensitively, preserves Arabic, and computes hasBeforeAfter', async () => {
+  seedData();
+
+  const port = portfolios.get(String(DENTIST_A_ID));
+  port.publishedCases = [
+    {
+      _id: new mongoose.Types.ObjectId(),
+      title: 'Root Canal 1',
+      treatmentType: ['endo'],
+      selectedImages: ['https://cdn.test/1.jpg'],
+      beforeImage: null,
+      afterImage: null,
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      title: 'Root Canal 2',
+      treatmentType: ['Endo'],
+      selectedImages: ['https://cdn.test/2.jpg'],
+      beforeImage: null,
+      afterImage: null,
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      title: 'Pediatric Smile',
+      treatmentType: ['علاج أسنان الأطفال'],
+      selectedImages: ['https://cdn.test/3.jpg'],
+      beforeImage: null,
+      afterImage: null,
+    },
+  ];
+
+  // No hardcoded General/Surgery/Implant injected; endo+Endo collapse into 'Endo' (count 2 first); hasBeforeAfter is false
+  const pubNoBA = await apiReq('GET', '/api/portfolio/dr-alice-dental');
+  assert.equal(pubNoBA.status, 200);
+  assert.deepEqual(pubNoBA.data.availableTreatmentTypes, ['Endo', 'علاج أسنان الأطفال']);
+  assert.equal(pubNoBA.data.hasBeforeAfter, false);
+
+  // Add Before/After pair to one case -> hasBeforeAfter flips true
+  port.publishedCases[1].beforeImage = 'https://cdn.test/b.jpg';
+  port.publishedCases[1].afterImage = 'https://cdn.test/a.jpg';
+  const pubWithBA = await apiReq('GET', '/api/portfolio/dr-alice-dental');
+  assert.equal(pubWithBA.status, 200);
+  assert.equal(pubWithBA.data.hasBeforeAfter, true);
+
+  // Empty published cases -> empty availableTreatmentTypes & false hasBeforeAfter
+  port.publishedCases = [];
+  const pubEmpty = await apiReq('GET', '/api/portfolio/dr-alice-dental');
+  assert.equal(pubEmpty.status, 200);
+  assert.deepEqual(pubEmpty.data.availableTreatmentTypes, []);
+  assert.equal(pubEmpty.data.hasBeforeAfter, false);
 });
 

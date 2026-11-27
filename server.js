@@ -30,18 +30,32 @@ const app = express();
 // Build allowed origins list from CLIENT_URL (supports comma-separated values)
 const allowedOrigins = [
   'http://localhost:5173',
+  'http://localhost:5174',
+  'http://localhost:5175',
   'http://localhost:3000',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:5174',
+  'http://127.0.0.1:5175',
+  'http://127.0.0.1:3000',
   'https://dentstory.vercel.app',
   'https://dentstory.site',
   ...(process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',').map(u => u.trim()) : []),
 ];
 
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true;
+  if (allowedOrigins.includes(origin)) return true;
+  // Dynamically allow all local development host/port permutations
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
+  return false;
+};
+
 // CORS must come BEFORE helmet so preflight responses aren't blocked
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (mobile apps, curl, Postman)
-      if (!origin || allowedOrigins.includes(origin)) {
+      // Allow requests with no origin (mobile apps, curl, Postman) or matching allowed origins
+      if (isAllowedOrigin(origin)) {
         callback(null, true);
       } else {
         callback(new Error(`CORS blocked: ${origin}`));
@@ -98,16 +112,29 @@ app.use((_req, res) => {
 // ── Error handler (must be last) ──────────────
 app.use(errorHandler);
 
-// ── Connect to MongoDB eagerly (works for both local & Vercel) ──
-connectDB();
-
-// ── Start server (local development only) ─────
-// On Vercel, the exported app is used as a serverless function handler.
-if (process.env.NODE_ENV !== 'production') {
-  const PORT = process.env.PORT || 5001;
-  app.listen(PORT, () => {
-    console.log(`  dentstory server running on port ${PORT}`);
+// ── Database connection & Server initialization ──
+if (process.env.NODE_ENV === 'production') {
+  // On Vercel serverless, connect eagerly on module load
+  connectDB().catch((err) => {
+    console.error(`❌  MongoDB connection error on startup: ${err.message}`);
   });
+} else {
+  // In local development, await connection before accepting incoming requests
+  // to prevent Mongoose buffer timeouts (buffering timed out after 10000ms)
+  const PORT = process.env.PORT || 5001;
+  connectDB()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`  dentstory server running on port ${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error(`❌  Failed to connect to MongoDB: ${err.message}`);
+      console.error(
+        '👉 Please verify that your current IP address is whitelisted in MongoDB Atlas Network Access (or set to 0.0.0.0/0 for development): https://cloud.mongodb.com'
+      );
+      process.exit(1);
+    });
 }
 
 // ── Export for Vercel serverless ───────────────

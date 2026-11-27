@@ -12,6 +12,7 @@ const {
   createPortfolio,
   updatePortfolio,
   updateVisibility,
+  updateShowcaseStyle,
   uploadPortfolioCover,
   uploadPortfolioCv,
   deletePortfolioCv,
@@ -39,6 +40,8 @@ router.post('/me/portfolio', protect, createPortfolio);
 router.put('/me/portfolio', protect, updatePortfolio);
 router.patch('/me/visibility', protect, updateVisibility);
 router.patch('/me/portfolio/visibility', protect, updateVisibility);
+router.patch('/me/style', protect, updateShowcaseStyle);
+router.patch('/me/portfolio/style', protect, updateShowcaseStyle);
 router.post('/me/portfolio/cover', protect, uploadCoverMiddleware, uploadPortfolioCover);
 router.post('/me/cv', protect, uploadCvMiddleware, uploadPortfolioCv);
 router.delete('/me/cv', protect, deletePortfolioCv);
@@ -64,6 +67,7 @@ router.get('/me/media-library', protect, getMediaLibrary);
 // These come AFTER /me/* to prevent slug matching "me"
 router.get('/public/:slug/cv.pdf', optionalProtect, streamPublicCv);
 router.get('/public/:slug/cv', optionalProtect, streamPublicCv);
+router.get('/public/:slug', optionalProtect, getPublicPortfolio);
 router.get('/:slug/cv.pdf', optionalProtect, streamPublicCv);
 router.get('/:slug/cv', optionalProtect, streamPublicCv);
 router.get('/:slug', optionalProtect, getPublicPortfolio);

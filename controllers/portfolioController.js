@@ -21,6 +21,20 @@ const ALLOWED_COVER_THEMES = new Set([
   'midnight-slate',
   'pearl-minimal',
 ]);
+const ALLOWED_SHOWCASE_STYLES = new Set([
+  'classic',
+  'surgical-filmstrip',
+  'radiograph-split',
+  'clinical-signature',
+]);
+const ALLOWED_CARD_STYLES = new Set([
+  'inherit',
+  'classic',
+  'surgical-filmstrip',
+  'radiograph-split',
+  'clinical-signature',
+]);
+const DEFAULT_SHOWCASE_STYLE = 'classic';
 const RESERVED_SLUGS = new Set([
   'me',
   'admin',
@@ -323,6 +337,24 @@ function sortPortfolioCases(cases = []) {
   });
 }
 
+const ARABIC_CHAR_REGEX = /[\u0600-\u06FF]/;
+
+/**
+ * Formats a clinical category label to clean Title Case while preserving Arabic labels intact.
+ */
+function formatCategoryDisplayLabel(raw = '') {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  if (ARABIC_CHAR_REGEX.test(cleaned)) {
+    return cleaned;
+  }
+  return cleaned
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
 /**
  * Extract all unique categories and treatment types for a portfolio case.
  */
@@ -353,7 +385,7 @@ function getCaseCategories(caseItem) {
  */
 const getPublicPortfolio = asyncHandler(async (req, res) => {
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-  const limit = Math.max(1, parseInt(req.query.limit, 10) || 12);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
   const treatmentTypeFilter = req.query.treatmentType || req.query.category;
   const skip = (page - 1) * limit;
 
@@ -382,16 +414,41 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
     throw new Error('This portfolio is currently in draft mode and not visible to the public.');
   }
 
-  // Sort cases deterministically: featured first, then numeric order, then newer
-  let allCases = sortPortfolioCases(portfolio.publishedCases || []);
+  // Sort strictly published cases belonging to this portfolio deterministically
+  let allCases = sortPortfolioCases(
+    (portfolio.publishedCases || []).filter((c) => c && c.isPublished !== false),
+  );
 
-  // Extract all unique treatment types across the entire portfolio (before filtering)
-  const availableTypesSet = new Set(['General']);
-  allCases.forEach(c => {
+  // Whether at least one published case in the full portfolio has Before & After photos
+  const hasBeforeAfter = allCases.some(
+    (c) =>
+      Boolean(c.beforeImage) &&
+      Boolean(c.afterImage) &&
+      String(c.beforeImage).trim() !== String(c.afterImage).trim(),
+  );
+
+  // Derive distinct categories strictly from the portfolio's actual published cases (case-insensitive dedupe)
+  const categoryStats = new Map();
+  allCases.forEach((c) => {
     const cats = getCaseCategories(c);
-    cats.forEach(t => availableTypesSet.add(t));
+    const seenInCase = new Set();
+    cats.forEach((rawCat) => {
+      const displayLabel = formatCategoryDisplayLabel(rawCat);
+      if (!displayLabel) return;
+      const lowerKey = displayLabel.toLowerCase();
+      if (seenInCase.has(lowerKey)) return;
+      seenInCase.add(lowerKey);
+      const existing = categoryStats.get(lowerKey);
+      categoryStats.set(lowerKey, {
+        label: existing ? existing.label : displayLabel,
+        count: (existing ? existing.count : 0) + 1,
+      });
+    });
   });
-  const availableTreatmentTypes = Array.from(availableTypesSet);
+
+  const availableTreatmentTypes = Array.from(categoryStats.values())
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .map((entry) => entry.label);
 
   // Apply filtering before pagination
   if (treatmentTypeFilter && treatmentTypeFilter !== 'All') {
@@ -418,6 +475,8 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
     publishedAt: c.publishedAt,
     order: c.order,
     isFeatured: Boolean(c.isFeatured),
+    cardStyle: c.cardStyle || 'inherit',
+    stepLabels: Array.isArray(c.stepLabels) ? c.stepLabels : [],
   }));
 
   const visibility = normalizeVisibility(portfolio.visibility, portfolio.showClinicInfo);
@@ -429,6 +488,7 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
       profilePhoto: portfolio.dentist_id?.profilePhoto || {},
     },
     slug: portfolio.slug,
+    showcaseStyle: portfolio.showcaseStyle || DEFAULT_SHOWCASE_STYLE,
     coverPhoto: portfolio.coverPhoto || null,
     coverTheme: portfolio.coverTheme || DEFAULT_COVER_THEME,
     cvUrl: visibility.cv ? (portfolio.cvUrl || '') : '',
@@ -446,6 +506,7 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
     isPublished: portfolio.isPublished,
     isDraftPreview: isOwnerPreview,
     availableTreatmentTypes,
+    hasBeforeAfter,
     cases: paginatedCases,
     pagination: {
       totalItems,
@@ -499,6 +560,7 @@ const getPublicCase = asyncHandler(async (req, res) => {
     },
     slug: portfolio.slug,
     isDraftPreview: isOwnerPreview,
+    showcaseStyle: portfolio.showcaseStyle || DEFAULT_SHOWCASE_STYLE,
     case: {
       _id: caseItem._id,
       title: caseItem.title,
@@ -512,6 +574,8 @@ const getPublicCase = asyncHandler(async (req, res) => {
       publishedAt: caseItem.publishedAt,
       order: caseItem.order,
       isFeatured: Boolean(caseItem.isFeatured),
+      cardStyle: caseItem.cardStyle || 'inherit',
+      stepLabels: Array.isArray(caseItem.stepLabels) ? caseItem.stepLabels : [],
     },
   });
 });
@@ -585,6 +649,8 @@ const getMyPortfolio = asyncHandler(async (req, res) => {
     beforeImage: c.beforeImage || null,
     afterImage: c.afterImage || null,
     isFeatured: Boolean(c.isFeatured),
+    cardStyle: c.cardStyle || 'inherit',
+    stepLabels: Array.isArray(c.stepLabels) ? c.stepLabels : [],
     globalRank: rawCases.findIndex((rc) => String(rc._id) === String(c._id)) + 1,
   }));
 
@@ -594,6 +660,7 @@ const getMyPortfolio = asyncHandler(async (req, res) => {
     ...portfolio,
     coverPhoto: portfolio.coverPhoto || null,
     coverTheme: portfolio.coverTheme || DEFAULT_COVER_THEME,
+    showcaseStyle: portfolio.showcaseStyle || DEFAULT_SHOWCASE_STYLE,
     cvUrl: portfolio.cvUrl || '',
     cvFileName: portfolio.cvFileName || '',
     cvPublicId: portfolio.cvPublicId || '',
@@ -721,6 +788,15 @@ const updatePortfolio = asyncHandler(async (req, res) => {
     portfolio.coverTheme = theme;
   }
 
+  if (req.body.showcaseStyle !== undefined) {
+    const style = typeof req.body.showcaseStyle === 'string' ? req.body.showcaseStyle.trim() : '';
+    if (!ALLOWED_SHOWCASE_STYLES.has(style)) {
+      res.status(400);
+      throw new Error('Invalid showcase style preset.');
+    }
+    portfolio.showcaseStyle = style;
+  }
+
   const previousCoverPhoto = portfolio.coverPhoto || null;
   if (req.body.coverPhoto !== undefined) {
     if (req.body.coverPhoto === null || req.body.coverPhoto === '') {
@@ -779,6 +855,32 @@ const updateVisibility = asyncHandler(async (req, res) => {
   res.json({
     visibility: updatedVis,
     showClinicInfo: portfolio.showClinicInfo,
+  });
+});
+
+/**
+ * PATCH /api/portfolio/me/style
+ * Update portfolio showcase style (classic, surgical-filmstrip, radiograph-split, clinical-signature).
+ */
+const updateShowcaseStyle = asyncHandler(async (req, res) => {
+  const portfolio = await Portfolio.findOne({ dentist_id: req.dentist._id });
+  if (!portfolio) {
+    res.status(404);
+    throw new Error('No portfolio found. Create one first.');
+  }
+
+  const { showcaseStyle } = req.body;
+  const style = typeof showcaseStyle === 'string' ? showcaseStyle.trim() : '';
+  if (!ALLOWED_SHOWCASE_STYLES.has(style)) {
+    res.status(400);
+    throw new Error('Invalid showcase style preset.');
+  }
+
+  portfolio.showcaseStyle = style;
+  await portfolio.save();
+
+  res.json({
+    showcaseStyle: portfolio.showcaseStyle,
   });
 });
 
@@ -894,6 +996,16 @@ const publishCase = asyncHandler(async (req, res) => {
         ) + 1
       : 0;
 
+  const rawCardStyle = typeof req.body.cardStyle === 'string' ? req.body.cardStyle.trim() : 'inherit';
+  const validatedCardStyle = ALLOWED_CARD_STYLES.has(rawCardStyle) ? rawCardStyle : 'inherit';
+
+  const mappedStepLabels = Array.isArray(req.body.stepLabels)
+    ? req.body.stepLabels
+        .slice(0, 8)
+        .map((lbl) => (typeof lbl === 'string' ? lbl.trim().slice(0, 50) : ''))
+    : [];
+  const validatedStepLabels = mappedStepLabels.some(Boolean) ? mappedStepLabels : [];
+
   const newCase = {
     session_id: req.body.session_id || new mongoose.Types.ObjectId(),
     title: trimmedTitle,
@@ -905,6 +1017,8 @@ const publishCase = asyncHandler(async (req, res) => {
     beforeImage: validatedBefore,
     afterImage: validatedAfter,
     order: nextOrder,
+    cardStyle: validatedCardStyle,
+    stepLabels: validatedStepLabels,
     publishedAt: new Date(),
   };
 
@@ -953,6 +1067,20 @@ const editCase = asyncHandler(async (req, res) => {
     } else {
       caseItem.treatmentType = ['General'];
     }
+  }
+
+  if (req.body.cardStyle !== undefined) {
+    const rawCardStyle = typeof req.body.cardStyle === 'string' ? req.body.cardStyle.trim() : 'inherit';
+    caseItem.cardStyle = ALLOWED_CARD_STYLES.has(rawCardStyle) ? rawCardStyle : 'inherit';
+  }
+
+  if (req.body.stepLabels !== undefined) {
+    const mappedStepLabels = Array.isArray(req.body.stepLabels)
+      ? req.body.stepLabels
+          .slice(0, 8)
+          .map((lbl) => (typeof lbl === 'string' ? lbl.trim().slice(0, 50) : ''))
+      : [];
+    caseItem.stepLabels = mappedStepLabels.some(Boolean) ? mappedStepLabels : [];
   }
 
   const previousImages = [
@@ -1539,6 +1667,10 @@ module.exports = {
   createPortfolio,
   updatePortfolio,
   updateVisibility,
+  updateShowcaseStyle,
+  ALLOWED_SHOWCASE_STYLES,
+  ALLOWED_CARD_STYLES,
+  DEFAULT_SHOWCASE_STYLE,
   DEFAULT_VISIBILITY,
   normalizeVisibility,
   uploadPortfolioCover,
