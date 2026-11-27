@@ -89,6 +89,16 @@ app.get('/api/health', (_req, res) => {
 // Apply global apiLimiter to all requests under /api
 app.use('/api', apiLimiter);
 
+// ── Ensure MongoDB is connected before API routes (serverless cold starts) ──
+app.use('/api', async (_req, _res, next) => {
+  try {
+    await connectDB();
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // ── API routes ────────────────────────────────
 app.use('/api/auth', authRoutes);
 app.use('/api/patients', patientRoutes);
