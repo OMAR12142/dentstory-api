@@ -6,6 +6,8 @@ const Patient = require('../models/Patient');
 const Appointment = require('../models/Appointment');
 const { analyticsCache } = require('../utils/cache');
 const { cleanupUploadedFiles, destroyUnreferencedMediaUrls } = require('../utils/cloudinaryMedia');
+const { resolveEffectivePlan, getPlanLimits } = require('../config/plans');
+const { checkResourceQuota, sendPlanError } = require('../middleware/planMiddleware');
 
 // ── Create Session ────────────────────────────
 // POST /api/sessions  (multipart/form-data)
@@ -54,11 +56,31 @@ const createSession = asyncHandler(async (req, res) => {
     throw new Error('No clinic assigned to this patient. Please edit the patient and assign a clinic first.');
   }
 
-  // 3. Collect Cloudinary secure_urls from uploaded files (limit total to 5)
+  // Enforce plan session quota & per-session image limit before creating session
+  const sessionQuota = await checkResourceQuota(req.dentist, res, 'sessions');
+  if (!sessionQuota.allowed) {
+    await cleanupUploadedFiles(req.files);
+    return;
+  }
+
+  const maxSessionImages = sessionQuota.limits.maxSessionImages || 5;
+  if (Array.isArray(req.files) && req.files.length > maxSessionImages) {
+    await cleanupUploadedFiles(req.files);
+    return sendPlanError(res, {
+      code: 'PLAN_LIMIT_REACHED',
+      feature: 'maxSessionImages',
+      requiredPlan: 'pro',
+      current: req.files.length,
+      limit: maxSessionImages,
+      message: `Your plan allows up to ${maxSessionImages} photo(s) per clinical session. Upgrade to Dentist Pro for up to 5 photos per session.`,
+    });
+  }
+
+  // 3. Collect Cloudinary secure_urls from uploaded files (limit total to plan max)
   let media_urls = req.files ? req.files.map((f) => f.path) : [];
-  if (media_urls.length > 5) {
-    await cleanupUploadedFiles(req.files.slice(5));
-    media_urls = media_urls.slice(0, 5);
+  if (media_urls.length > maxSessionImages) {
+    await cleanupUploadedFiles(req.files.slice(maxSessionImages));
+    media_urls = media_urls.slice(0, maxSessionImages);
   }
 
   // 4. Auto-calculate dentist_cut using patient's commission (with clinic default as fallback)
@@ -345,11 +367,26 @@ const updateSession = asyncHandler(async (req, res) => {
     const newMediaUrls = req.files ? req.files.map((f) => f.path) : [];
     let combinedMedia = [...baseMedia, ...newMediaUrls];
 
-    // Enforce 5 image limit and track any excess newly uploaded files for cleanup
-    if (combinedMedia.length > 5) {
-      const keptNewCount = Math.max(0, 5 - baseMedia.length);
+    const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+    const maxSessionImages = limits.maxSessionImages || 5;
+
+    if (newMediaUrls.length > 0 && combinedMedia.length > maxSessionImages) {
+      await cleanupUploadedFiles(req.files);
+      return sendPlanError(res, {
+        code: 'PLAN_LIMIT_REACHED',
+        feature: 'maxSessionImages',
+        requiredPlan: 'pro',
+        current: combinedMedia.length,
+        limit: maxSessionImages,
+        message: `Your plan allows up to ${maxSessionImages} photo(s) per clinical session. Upgrade to Dentist Pro for up to 5 photos per session.`,
+      });
+    }
+
+    // Enforce plan image limit when no new files were uploaded or keep capped
+    if (combinedMedia.length > maxSessionImages) {
+      const keptNewCount = Math.max(0, maxSessionImages - baseMedia.length);
       truncatedNewFiles = req.files ? req.files.slice(keptNewCount) : [];
-      combinedMedia = combinedMedia.slice(0, 5);
+      combinedMedia = combinedMedia.slice(0, maxSessionImages);
     }
 
     req.body.media_urls = combinedMedia;

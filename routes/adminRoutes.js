@@ -7,9 +7,13 @@ const {
   toggleDentistStatus,
   getRevenueStats,
   getDentistProfile,
+  updateDentistByAdmin,
+  deleteDentistCascade,
   resetDentistPassword,
   impersonateDentist,
   togglePortfolioSuspension,
+  updateDentistSubscription,
+  seedFoundingDoctors,
 } = require('../controllers/adminController');
 const {
   createAnnouncement,
@@ -41,6 +45,12 @@ router.get('/dentists', getAllDentists);
 // GET /api/admin/dentists/:id → single dentist detail (drill-down)
 router.get('/dentists/:id', getDentistProfile);
 
+// PATCH /api/admin/dentists/:id → update dentist profile & portfolio slug
+router.patch('/dentists/:id', updateDentistByAdmin);
+
+// DELETE /api/admin/dentists/:id → permanently delete dentist + cascade data/media
+router.delete('/dentists/:id', deleteDentistCascade);
+
 // PATCH /api/admin/dentists/:id/status → toggle active/suspended
 router.patch('/dentists/:id/status', toggleDentistStatus);
 
@@ -52,5 +62,11 @@ router.post('/dentists/:id/impersonate', impersonateDentist);
 
 // PATCH /api/admin/dentists/:id/portfolio-status → toggle portfolio suspension
 router.patch('/dentists/:id/portfolio-status', togglePortfolioSuspension);
+
+// PATCH /api/admin/dentists/:id/subscription → manual InstaPay/wallet/admin plan activation
+router.patch('/dentists/:id/subscription', updateDentistSubscription);
+
+// POST /api/admin/seed-founding-doctors → mark featured showcase doctors as lifetime founding members
+router.post('/seed-founding-doctors', seedFoundingDoctors);
 
 module.exports = router;

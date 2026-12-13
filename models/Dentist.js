@@ -33,6 +33,11 @@ const dentistSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    specialty: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     // ── Role-Based Access Control ────────────────
     role: {
       type: String,
@@ -59,6 +64,77 @@ const dentistSchema = new mongoose.Schema(
     hasCompletedOnboarding: {
       type: Boolean,
       default: false,
+    },
+    // ── SaaS Subscription & Manual Activation ───
+    subscription: {
+      plan: {
+        type: String,
+        enum: ['starter', 'pro', 'elite'],
+        default: 'starter',
+      },
+      status: {
+        type: String,
+        enum: ['active', 'pending_verification', 'past_due', 'canceled', 'expired'],
+        default: 'active',
+      },
+      billingCycle: {
+        type: String,
+        enum: ['monthly', 'quarterly', 'semiannual', 'annual', 'lifetime'],
+        default: 'monthly',
+      },
+      requestedPlan: {
+        type: String,
+        enum: ['pro', 'elite', null],
+        default: null,
+      },
+      requestedCycle: {
+        type: String,
+        enum: ['monthly', 'quarterly', 'semiannual', 'annual', null],
+        default: null,
+      },
+      requestedCurrency: {
+        type: String,
+        enum: ['EGP', 'SAR', 'USD'],
+        default: 'EGP',
+      },
+      isLifetime: {
+        type: Boolean,
+        default: false,
+      },
+      isFoundingMember: {
+        type: Boolean,
+        default: false,
+      },
+      currentPeriodStart: {
+        type: Date,
+        default: null,
+      },
+      currentPeriodEnd: {
+        type: Date,
+        default: null,
+      },
+      provider: {
+        type: String,
+        enum: ['none', 'manual_instapay', 'manual_wallet', 'admin_grant'],
+        default: 'none',
+      },
+      manualReference: {
+        type: String,
+        default: '',
+        trim: true,
+        maxlength: 120,
+      },
+      notes: {
+        type: String,
+        default: '',
+        trim: true,
+        maxlength: 500,
+      },
+      updatedByAdmin: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Dentist',
+        default: null,
+      },
     },
   },
   { timestamps: true }

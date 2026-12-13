@@ -8,8 +8,10 @@ const {
 } = require('../controllers/fixedSalaryController');
 
 const { protect } = require('../middleware/authMiddleware');
+const { requireFeature } = require('../middleware/planMiddleware');
 
 router.use(protect); // All fixed salary routes require authentication
+router.use(requireFeature('allowFinancialAnalytics', 'pro'));
 
 router.route('/')
   .get(getFixedSalaries)

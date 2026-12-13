@@ -1,9 +1,12 @@
 const express = require('express');
 const { protect, optionalProtect } = require('../middleware/authMiddleware');
+const { requireFeature } = require('../middleware/planMiddleware');
 const {
   uploadPortfolioImages,
   uploadPortfolioCover: uploadCoverMiddleware,
   uploadPortfolioCv: uploadCvMiddleware,
+  uploadPortfolioVideo,
+  uploadVideoPoster,
 } = require('../middleware/uploadMiddleware');
 const {
   getPublicPortfolio,
@@ -16,6 +19,9 @@ const {
   uploadPortfolioCover,
   uploadPortfolioCv,
   deletePortfolioCv,
+  uploadFeaturedVideo,
+  updateFeaturedVideo,
+  deleteFeaturedVideo,
   streamPublicCv,
   streamOwnerCv,
   togglePortfolio,
@@ -42,15 +48,18 @@ router.patch('/me/visibility', protect, updateVisibility);
 router.patch('/me/portfolio/visibility', protect, updateVisibility);
 router.patch('/me/style', protect, updateShowcaseStyle);
 router.patch('/me/portfolio/style', protect, updateShowcaseStyle);
-router.post('/me/portfolio/cover', protect, uploadCoverMiddleware, uploadPortfolioCover);
-router.post('/me/cv', protect, uploadCvMiddleware, uploadPortfolioCv);
+router.post('/me/portfolio/cover', protect, requireFeature('allowCustomCover', 'pro'), uploadCoverMiddleware, uploadPortfolioCover);
+router.post('/me/cv', protect, requireFeature('allowCvUpload', 'pro'), uploadCvMiddleware, uploadPortfolioCv);
 router.delete('/me/cv', protect, deletePortfolioCv);
 router.get('/me/cv/preview', protect, streamOwnerCv);
 router.get('/me/cv.pdf', protect, streamOwnerCv);
-router.post('/me/portfolio/cv', protect, uploadCvMiddleware, uploadPortfolioCv);
+router.post('/me/portfolio/cv', protect, requireFeature('allowCvUpload', 'pro'), uploadCvMiddleware, uploadPortfolioCv);
 router.delete('/me/portfolio/cv', protect, deletePortfolioCv);
 router.get('/me/portfolio/cv/preview', protect, streamOwnerCv);
 router.get('/me/portfolio/cv.pdf', protect, streamOwnerCv);
+router.post('/featured-video', protect, requireFeature('allowPortfolioVideo', 'pro'), uploadPortfolioVideo, uploadFeaturedVideo);
+router.patch('/featured-video', protect, requireFeature('allowPortfolioVideo', 'pro'), uploadVideoPoster, updateFeaturedVideo);
+router.delete('/featured-video', protect, deleteFeaturedVideo);
 router.put('/me/portfolio/toggle', protect, togglePortfolio);
 router.post('/me/portfolio/cases', protect, publishCase);
 router.put('/me/portfolio/cases/:caseId', protect, editCase);

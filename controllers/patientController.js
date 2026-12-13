@@ -1,8 +1,35 @@
+const mongoose = require('mongoose');
 const asyncHandler = require('express-async-handler');
 const Patient = require('../models/Patient');
 const Clinic = require('../models/Clinic');
+const Session = require('../models/Session');
 const Appointment = require('../models/Appointment');
 const { analyticsCache } = require('../utils/cache');
+const { resolveEffectivePlan, getPlanLimits } = require('../config/plans');
+const { checkResourceQuota, assertFeature, sendPlanError } = require('../middleware/planMiddleware');
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseDateBoundary(dateStr, isEndOfDay = false) {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim());
+  if (match) {
+    const [, y, m, d] = match;
+    const year = Number(y);
+    const month = Number(m) - 1;
+    const day = Number(d);
+    return isEndOfDay
+      ? new Date(year, month, day, 23, 59, 59, 999)
+      : new Date(year, month, day, 0, 0, 0, 0);
+  }
+  const parsed = new Date(dateStr);
+  if (Number.isNaN(parsed.getTime())) return null;
+  if (isEndOfDay) parsed.setHours(23, 59, 59, 999);
+  else parsed.setHours(0, 0, 0, 0);
+  return parsed;
+}
 
 // ── Create Patient ────────────────────────────
 // POST /api/patients
@@ -24,6 +51,24 @@ const createPatient = asyncHandler(async (req, res) => {
   if (!clinic) {
     res.status(403);
     throw new Error('Clinic not found or access denied');
+  }
+
+  const quota = await checkResourceQuota(req.dentist, res, 'patients');
+  if (!quota.allowed) return;
+
+  const hasCustomCommission =
+    commission_percentage !== undefined &&
+    commission_percentage !== '' &&
+    commission_percentage !== null &&
+    parseFloat(commission_percentage) !== clinic.default_commission_percentage;
+
+  if (hasCustomCommission && !quota.limits.allowPatientCommissionOverride) {
+    return sendPlanError(res, {
+      code: 'PLAN_UPGRADE_REQUIRED',
+      feature: 'allowPatientCommissionOverride',
+      requiredPlan: 'pro',
+      message: 'Custom per-patient commission overrides require Dentist Pro or higher.',
+    });
   }
 
   // Use body value if provided (dentist override), otherwise copy from clinic default
@@ -67,35 +112,28 @@ const getPatients = asyncHandler(async (req, res) => {
   }
 
   if (dateFrom || dateTo) {
-    filter.createdAt = {};
+    const createdAtFilter = {};
     if (dateFrom && dateTo) {
-      // Range: from dateFrom 00:00 to dateTo 23:59
-      const from = new Date(dateFrom);
-      from.setHours(0, 0, 0, 0);
-      filter.createdAt.$gte = from;
-
-      const to = new Date(dateTo);
-      to.setHours(23, 59, 59, 999);
-      filter.createdAt.$lte = to;
+      const from = parseDateBoundary(dateFrom, false);
+      const to = parseDateBoundary(dateTo, true);
+      if (from) createdAtFilter.$gte = from;
+      if (to) createdAtFilter.$lte = to;
     } else if (dateFrom) {
-      // Single day: from dateFrom 00:00 to dateFrom 23:59
-      const from = new Date(dateFrom);
-      from.setHours(0, 0, 0, 0);
-      filter.createdAt.$gte = from;
-
-      const to = new Date(dateFrom);
-      to.setHours(23, 59, 59, 999);
-      filter.createdAt.$lte = to;
+      const from = parseDateBoundary(dateFrom, false);
+      const to = parseDateBoundary(dateFrom, true);
+      if (from) createdAtFilter.$gte = from;
+      if (to) createdAtFilter.$lte = to;
     } else if (dateTo) {
-      // Until day: from beginning of time to dateTo 23:59
-      const to = new Date(dateTo);
-      to.setHours(23, 59, 59, 999);
-      filter.createdAt.$lte = to;
+      const to = parseDateBoundary(dateTo, true);
+      if (to) createdAtFilter.$lte = to;
+    }
+    if (Object.keys(createdAtFilter).length > 0) {
+      filter.createdAt = createdAtFilter;
     }
   }
 
-  if (search) {
-    const searchRegex = new RegExp(search, 'i');
+  if (search && String(search).trim()) {
+    const searchRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
     filter.$or = [
       { name: searchRegex },
       { phone: searchRegex },
@@ -123,8 +161,50 @@ const getPatients = asyncHandler(async (req, res) => {
     Patient.countDocuments(filter),
   ]);
 
+  const summaryByPatient = new Map();
+  if (patients.length > 0) {
+    const patientIds = patients.map((p) => p._id);
+    const sessionStats = await Session.aggregate([
+      {
+        $match: {
+          dentist_id: req.dentist._id,
+          patient_id: { $in: patientIds },
+          isDeleted: { $ne: true },
+        },
+      },
+      {
+        $group: {
+          _id: '$patient_id',
+          sessionsCount: { $sum: 1 },
+          totalCost: { $sum: '$total_cost' },
+          totalPaid: { $sum: '$amount_paid' },
+        },
+      },
+    ]);
+    for (const stat of sessionStats) {
+      const totalCost = stat.totalCost || 0;
+      const totalPaid = stat.totalPaid || 0;
+      summaryByPatient.set(stat._id.toString(), {
+        sessionsCount: stat.sessionsCount || 0,
+        totalCost,
+        totalPaid,
+        remainingBalance: Math.max(0, totalCost - totalPaid),
+      });
+    }
+  }
+
+  const enrichedPatients = patients.map((p) => {
+    const summary = summaryByPatient.get(p._id.toString()) || {
+      sessionsCount: 0,
+      totalCost: 0,
+      totalPaid: 0,
+      remainingBalance: 0,
+    };
+    return { ...p, ...summary };
+  });
+
   res.json({
-    patients,
+    patients: enrichedPatients,
     page,
     limit,
     totalPages: Math.ceil(total / limit),
@@ -154,6 +234,8 @@ const getPatientById = asyncHandler(async (req, res) => {
 const updatePatient = asyncHandler(async (req, res) => {
   const { clinic_id, commission_percentage, ...rest } = req.body;
 
+  const effectivePlan = resolveEffectivePlan(req.dentist);
+  const limits = getPlanLimits(effectivePlan);
   const updatePayload = { ...rest };
 
   if (clinic_id !== undefined) {
@@ -168,6 +250,19 @@ const updatePatient = asyncHandler(async (req, res) => {
         res.status(403);
         throw new Error('Clinic not found or access denied');
       }
+      const hasCustomCommission =
+        commission_percentage !== undefined &&
+        commission_percentage !== '' &&
+        commission_percentage !== null &&
+        parseFloat(commission_percentage) !== clinic.default_commission_percentage;
+      if (hasCustomCommission && !limits.allowPatientCommissionOverride) {
+        return sendPlanError(res, {
+          code: 'PLAN_UPGRADE_REQUIRED',
+          feature: 'allowPatientCommissionOverride',
+          requiredPlan: 'pro',
+          message: 'Custom per-patient commission overrides require Dentist Pro or higher.',
+        });
+      }
       updatePayload.clinic_id = clinic._id;
       // Use the body value if provided, otherwise copy from clinic default
       updatePayload.commission_percentage =
@@ -176,6 +271,21 @@ const updatePatient = asyncHandler(async (req, res) => {
           : clinic.default_commission_percentage;
     }
   } else if (commission_percentage !== undefined && commission_percentage !== '') {
+    if (!limits.allowPatientCommissionOverride) {
+      const existingPatient = await Patient.findOne({
+        _id: req.params.id,
+        dentist_id: req.dentist._id,
+      }).populate('clinic_id', 'default_commission_percentage');
+      const clinicDefault = existingPatient?.clinic_id?.default_commission_percentage;
+      if (clinicDefault === undefined || parseFloat(commission_percentage) !== clinicDefault) {
+        return sendPlanError(res, {
+          code: 'PLAN_UPGRADE_REQUIRED',
+          feature: 'allowPatientCommissionOverride',
+          requiredPlan: 'pro',
+          message: 'Custom per-patient commission overrides require Dentist Pro or higher.',
+        });
+      }
+    }
     // Allow updating commission independently (without changing clinic)
     updatePayload.commission_percentage = parseFloat(commission_percentage);
   }
@@ -266,17 +376,56 @@ const deletePatient = asyncHandler(async (req, res) => {
 // ── Bulk Import Patients ──────────────────────
 // POST /api/patients/bulk
 const bulkImportPatients = asyncHandler(async (req, res) => {
-  const patientsData = req.body;
+  if (!assertFeature(req.dentist, res, 'allowBulkImport', 'pro', 'Bulk Excel patient import requires Dentist Pro or higher.')) {
+    return;
+  }
+
+  const patientsData = Array.isArray(req.body) ? req.body : req.body?.patients;
+  const defaultClinicId = (!Array.isArray(req.body) ? req.body?.defaultClinicId : null) || req.query?.defaultClinicId || null;
 
   if (!Array.isArray(patientsData) || patientsData.length === 0) {
     res.status(400);
     throw new Error('No patients provided for import');
   }
 
-  const patientsToInsert = patientsData.map((patient) => ({
-    ...patient,
-    dentist_id: req.dentist._id,
-  }));
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  if (limits.maxBulkImportRows !== null && patientsData.length > limits.maxBulkImportRows) {
+    return sendPlanError(res, {
+      code: 'PLAN_LIMIT_REACHED',
+      feature: 'maxBulkImportRows',
+      requiredPlan: 'elite',
+      current: patientsData.length,
+      limit: limits.maxBulkImportRows,
+      message: `Your plan allows importing up to ${limits.maxBulkImportRows} patients per batch. Upgrade to Elite for unlimited bulk imports.`,
+    });
+  }
+
+  let validatedDefaultClinic = null;
+  if (defaultClinicId) {
+    if (!mongoose.Types.ObjectId.isValid(defaultClinicId)) {
+      res.status(400);
+      throw new Error('Invalid default clinic ID provided');
+    }
+    validatedDefaultClinic = await Clinic.findOne({ _id: defaultClinicId, dentist_id: req.dentist._id });
+    if (!validatedDefaultClinic) {
+      res.status(403);
+      throw new Error('Default clinic not found or access denied');
+    }
+  }
+
+  const patientsToInsert = patientsData.map((patient) => {
+    const nextPatient = {
+      ...patient,
+      dentist_id: req.dentist._id,
+    };
+    if (!nextPatient.clinic_id && validatedDefaultClinic) {
+      nextPatient.clinic_id = validatedDefaultClinic._id;
+      if (nextPatient.commission_percentage === undefined || nextPatient.commission_percentage === null) {
+        nextPatient.commission_percentage = validatedDefaultClinic.default_commission_percentage;
+      }
+    }
+    return nextPatient;
+  });
 
   try {
     const insertedPatients = await Patient.insertMany(patientsToInsert, { ordered: false });

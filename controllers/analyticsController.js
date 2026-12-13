@@ -6,6 +6,7 @@ const Patient = require('../models/Patient');
 const FixedSalary = require('../models/FixedSalary');
 const Expense = require('../models/Expense');
 const { analyticsCache } = require('../utils/cache');
+const { resolveEffectivePlan, getPlanLimits } = require('../config/plans');
 
 // ── Helper: Calculate Date Range ──────────────
 const getDateRange = (timeframe) => {
@@ -38,13 +39,16 @@ const getDateRange = (timeframe) => {
 const getDashboardStats = asyncHandler(async (req, res) => {
   const { timeframe = 'monthly' } = req.query;
   const dentistId = req.dentist._id;
+  const effectivePlan = resolveEffectivePlan(req.dentist);
+  const limits = getPlanLimits(effectivePlan);
+  const allowFinancialAnalytics = Boolean(limits.allowFinancialAnalytics);
 
   if (!dentistId) {
     return res.status(401).json({ error: 'Dentist ID required' });
   }
 
   // ── CACHE CHECK ───────────────────────────
-  const cacheKey = `dash_${dentistId}_${timeframe}`;
+  const cacheKey = `dash_${dentistId}_${timeframe}_${effectivePlan}`;
   const cachedData = analyticsCache.get(cacheKey);
   if (cachedData) return res.json(cachedData);
 
@@ -205,15 +209,16 @@ const getDashboardStats = asyncHandler(async (req, res) => {
       start: startDate.toISOString(),
       end: endDate.toISOString(),
     },
+    financialRestricted: !allowFinancialAnalytics,
     stats: {
-      totalEarnings,
+      totalEarnings: allowFinancialAnalytics ? totalEarnings : 0,
       totalSessions,
       patientsAdded: totalPatientsCount,
       activePatients,
-      monthly_fixed_salary,
-      totalExpenses,
+      monthly_fixed_salary: allowFinancialAnalytics ? monthly_fixed_salary : 0,
+      totalExpenses: allowFinancialAnalytics ? totalExpenses : 0,
     },
-    earnings: earningsData,
+    earnings: allowFinancialAnalytics ? earningsData : [],
   };
 
   // Cache for 300 seconds (5 minutes)
@@ -369,7 +374,8 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
     year = new Date().getFullYear(),
     month,
     startDate: customStart,
-    endDate: customEnd
+    endDate: customEnd,
+    clinicId,
   } = req.query;
 
   const dentistId = req.dentist._id;
@@ -379,15 +385,30 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
   }
 
   // ── CACHE CHECK ───────────────────────────
-  const cacheKey = `hist_${dentistId}_${filterType}_${year}_${month}_${customStart}_${customEnd}`;
+  const cacheKey = `hist_${dentistId}_${filterType}_${year}_${month}_${customStart}_${customEnd}_${clinicId || 'all'}`;
   const cachedData = analyticsCache.get(cacheKey);
   if (cachedData) return res.json(cachedData);
 
-  // SECURITY: Always filter by dentist_id
-  const dentistClinics = await Clinic.find({ dentist_id: dentistId })
-    .select('_id')
-    .lean();
-  const clinicIds = dentistClinics.map((c) => c._id);
+  // SECURITY: Always filter by dentist_id (and optional clinicId owned by dentist)
+  const fullDentistClinics = await Clinic.find({ dentist_id: dentistId }).lean();
+  const ownedClinicIds = fullDentistClinics.map((c) => c._id);
+  const selectedClinicDoc = clinicId
+    ? fullDentistClinics.find((c) => c._id.toString() === String(clinicId))
+    : null;
+  if (clinicId && !selectedClinicDoc) {
+    return res.status(404).json({ error: 'Clinic not found' });
+  }
+  const clinicIds = selectedClinicDoc ? [selectedClinicDoc._id] : ownedClinicIds;
+
+  const parseYmdLocal = (raw, endOfDay = false) => {
+    if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}/.test(raw)) {
+      const [y, m, d] = raw.slice(0, 10).split('-').map(Number);
+      return endOfDay ? new Date(y, m - 1, d, 23, 59, 59, 999) : new Date(y, m - 1, d, 0, 0, 0, 0);
+    }
+    const dt = new Date(raw);
+    if (endOfDay) dt.setHours(23, 59, 59, 999);
+    return dt;
+  };
 
   // 1. Define the Date Match Stage
   let dateMatch = {};
@@ -401,11 +422,9 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
     };
   } else if (filterType === 'custom' && customStart && customEnd) {
     dateMatch = {
-      $gte: new Date(customStart),
-      $lte: new Date(customEnd),
+      $gte: parseYmdLocal(customStart, false),
+      $lte: parseYmdLocal(customEnd, true),
     };
-    // Ensure the end date covers the full day
-    dateMatch.$lte.setHours(23, 59, 59, 999);
   } else if (filterType === 'all' || (filterType === 'custom' && (!customStart || !customEnd))) {
     // No date restriction for "All-Time" or if custom dates are missing
     dateMatch = { $exists: true };
@@ -472,8 +491,8 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
     });
     formattedTrend = completeYearlyTrend;
   } else if (filterType === 'custom' && customStart && customEnd) {
-    const startObj = new Date(customStart);
-    const endObj = new Date(customEnd);
+    const startObj = parseYmdLocal(customStart, false);
+    const endObj = parseYmdLocal(customEnd, true);
     const completeCustomTrend = [];
     
     let y = startObj.getFullYear();
@@ -550,8 +569,10 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
   ]);
 
   // Combine session cuts with prorated fixed salaries
-  const fullDentistClinics = await Clinic.find({ dentist_id: dentistId }).lean();
-  const dentistFixedSalaries = await FixedSalary.find({ dentist_id: dentistId }).lean();
+  const dentistFixedSalaries = await FixedSalary.find({
+    dentist_id: dentistId,
+    clinic_id: { $in: clinicIds },
+  }).lean();
 
   const currentYear = new Date().getFullYear();
   const currentMonth = new Date().getMonth() + 1;
@@ -599,6 +620,7 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
         dentist_id: mongoose.Types.ObjectId.isValid(dentistId)
           ? new mongoose.Types.ObjectId(dentistId)
           : dentistId,
+        clinic_id: { $in: clinicIds },
         date: dateMatch,
         isDeleted: { $ne: true },
       },
@@ -645,9 +667,12 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
     let fsTotal = 0;
 
     if (filterType === 'yearly') {
-      // Sum for each applicable month of the selected year
+      // Sum for selectedMonth only when provided; otherwise sum all elapsed months of selectedYear
+      const startM = selectedMonth ? selectedMonth - 1 : 0;
       const maxMonth = selectedYear < currentYear ? 11 : (currentMonth - 1); // 0-indexed
-      for (let m = 0; m <= maxMonth; m++) {
+      const endM = selectedMonth ? Math.min(selectedMonth - 1, maxMonth) : maxMonth;
+      for (let m = startM; m <= endM; m++) {
+        if (selectedYear > currentYear) continue;
         if (selectedYear < createdYear) continue;
         if (selectedYear === createdYear && m < createdMonth0) continue;
 
@@ -668,18 +693,17 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
       }
       if (currentDay >= fs.salary_day) fsTotal += fs.amount;
     } else {
-      // custom or single month
+      // custom range
       let customStartObj = new Date(createdYear, createdMonth0, 1);
       let customEndObj = new Date();
       
       if (filterType === 'custom') {
         if (customStart) {
-          const parsedStart = new Date(customStart);
+          const parsedStart = parseYmdLocal(customStart, false);
           if (parsedStart > customStartObj) customStartObj = parsedStart;
         }
         if (customEnd) {
-          customEndObj = new Date(customEnd);
-          customEndObj.setHours(23, 59, 59, 999);
+          customEndObj = parseYmdLocal(customEnd, true);
         }
       }
       
@@ -725,6 +749,7 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
         dentist_id: mongoose.Types.ObjectId.isValid(dentistId)
           ? new mongoose.Types.ObjectId(dentistId)
           : dentistId,
+        clinic_id: { $in: clinicIds },
         date: breakdownMatch,
         isDeleted: { $ne: true },
       },
@@ -767,15 +792,21 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
   monthlyBreakdown.sort((a, b) => b.earnings - a.earnings);
 
   const totalEarnings = formattedTrend.reduce((sum, m) => sum + m.earnings + (m.fixed_salary || 0), 0);
+  const totalFixedSalaries = formattedTrend.reduce((sum, m) => sum + (m.fixed_salary || 0), 0);
   const totalSessions = formattedTrend.reduce((sum, m) => sum + m.sessions, 0);
   const totalExpenses = formattedTrend.reduce((sum, m) => sum + (m.expenses || 0), 0);
-  const periodEarnings = monthlyBreakdown.reduce((sum, m) => sum + m.earnings, 0);
+
+  const periodEarnings = monthlyBreakdown.reduce((sum, m) => sum + (m.earnings || 0), 0);
+  const periodFixedSalaries = monthlyBreakdown.reduce((sum, m) => sum + (m.fixed_salary || 0), 0);
+  const periodExpenses = monthlyBreakdown.reduce((sum, m) => sum + (m.expenses || 0), 0);
+  const periodSessions = monthlyBreakdown.reduce((sum, m) => sum + (m.sessions || 0), 0);
 
   // 4. Calculate Total Patients Added in this period
   const totalPatients = await Patient.countDocuments({
     dentist_id: mongoose.Types.ObjectId.isValid(dentistId)
       ? new mongoose.Types.ObjectId(dentistId)
       : dentistId,
+    ...(selectedClinicDoc ? { clinic_id: selectedClinicDoc._id } : {}),
     createdAt: dateMatch,
     isDeleted: { $ne: true }
   });
@@ -784,10 +815,15 @@ const getEarningsHistory = asyncHandler(async (req, res) => {
     filterType,
     summary: {
       totalYearlyEarnings: Math.round(totalEarnings * 100) / 100,
+      totalFixedSalaries: Math.round(totalFixedSalaries * 100) / 100,
       totalYearlySessions: totalSessions,
       totalMonthlyEarnings: Math.round(periodEarnings * 100) / 100,
       totalExpenses: Math.round(totalExpenses * 100) / 100,
-      totalPatients: totalPatients,
+      periodEarnings: Math.round(periodEarnings * 100) / 100,
+      periodFixedSalaries: Math.round(periodFixedSalaries * 100) / 100,
+      periodExpenses: Math.round(periodExpenses * 100) / 100,
+      periodSessions,
+      totalPatients,
     },
     yearlyTrend: formattedTrend,
     monthlyBreakdown,

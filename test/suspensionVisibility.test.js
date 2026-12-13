@@ -118,6 +118,7 @@ function seedData() {
     status: 'active',
     profilePhoto: { url: 'https://res.cloudinary.com/demo/alice.jpg', publicId: 'dentstory/avatars/alice' },
     hasCompletedOnboarding: true,
+    subscription: { plan: 'elite', status: 'active', billingCycle: 'lifetime', isLifetime: true },
     _plainPassword: 'password123',
   });
 
@@ -130,6 +131,7 @@ function seedData() {
     status: 'active',
     profilePhoto: { url: '', publicId: '' },
     hasCompletedOnboarding: true,
+    subscription: { plan: 'elite', status: 'active', billingCycle: 'lifetime', isLifetime: true },
     _plainPassword: 'password123',
   });
 
@@ -245,7 +247,16 @@ test.before(async () => {
         return {
           ...found,
           publishedCases: found.publishedCases,
-          dentist_id: d ? { _id: d._id, name: d.name, profilePhoto: d.profilePhoto, status: d.status } : null,
+          dentist_id: d
+            ? {
+                _id: d._id,
+                name: d.name,
+                profilePhoto: d.profilePhoto,
+                status: d.status,
+                role: d.role,
+                subscription: d.subscription,
+              }
+            : null,
         };
       }
       return found;

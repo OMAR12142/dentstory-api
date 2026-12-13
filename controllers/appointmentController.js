@@ -2,6 +2,7 @@ const asyncHandler = require('express-async-handler');
 const mongoose = require('mongoose');
 const Appointment = require('../models/Appointment');
 const Clinic = require('../models/Clinic');
+const { checkResourceQuota } = require('../middleware/planMiddleware');
 
 // ── Helpers ──────────────────────────────────────
 
@@ -157,6 +158,9 @@ const createAppointment = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error('End time must be after start time');
   }
+
+  const quota = await checkResourceQuota(req.dentist, res, 'appointments');
+  if (!quota.allowed) return;
 
   // Conflict check
   const conflict = await findConflict(req.dentist._id, clinic_id, date, startTime, endTime);

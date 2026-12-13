@@ -129,14 +129,59 @@ const portfolioCvUpload = multer({
 
 const uploadPortfolioCv = portfolioCvUpload.single('cv');
 
+// ── Portfolio Featured Video Upload (Single, up to 100 MB raw for browser trimming) ─
+const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+const MAX_PORTFOLIO_VIDEO_BYTES = 100 * 1024 * 1024;
+
+const videoFileFilter = (_req, file, cb) => {
+  if (ALLOWED_VIDEO_MIMES.has(file.mimetype)) {
+    cb(null, true);
+  } else {
+    const err = new Error('Only MP4, MOV, and WebM videos are allowed');
+    err.statusCode = 400;
+    cb(err, false);
+  }
+};
+
+const uploadPortfolioVideo = multer({
+  storage: multer.memoryStorage(),
+  fileFilter: videoFileFilter,
+  limits: {
+    fileSize: MAX_PORTFOLIO_VIDEO_BYTES,
+    files: 1,
+  },
+}).single('video');
+
+const videoPosterStorage = new CloudinaryStorage({
+  cloudinary,
+  params: async (req) => ({
+    folder: `dentstory/portfolio-videos/${req.dentist._id}/posters`,
+    allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
+    transformation: [{ width: 1280, crop: 'limit', quality: 'auto' }],
+  }),
+});
+
+const uploadVideoPoster = multer({
+  storage: videoPosterStorage,
+  fileFilter: imageFileFilter,
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+    files: 1,
+  },
+}).single('poster');
+
 module.exports = {
   uploadImages,
   uploadPortfolioImages,
   uploadPortfolioCover,
   uploadPortfolioCv,
+  uploadPortfolioVideo,
+  uploadVideoPoster,
   uploadAvatar,
   imageFileFilter,
   pdfFileFilter,
+  videoFileFilter,
   MAX_PORTFOLIO_CASE_IMAGES,
+  MAX_PORTFOLIO_VIDEO_BYTES,
 };
 

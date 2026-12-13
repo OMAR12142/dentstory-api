@@ -1,6 +1,7 @@
 const asyncHandler = require('express-async-handler');
 const Task = require('../models/Task');
 const Clinic = require('../models/Clinic');
+const { checkResourceQuota } = require('../middleware/planMiddleware');
 
 // ── Get all tasks for logged-in dentist ────
 // GET /api/tasks
@@ -25,6 +26,9 @@ const createTask = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error('Task text is required');
   }
+
+  const quota = await checkResourceQuota(req.dentist, res, 'tasks');
+  if (!quota.allowed) return;
 
   // Verify clinic ownership if provided
   if (clinic_id) {

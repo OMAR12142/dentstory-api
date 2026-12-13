@@ -23,6 +23,7 @@ const announcementRoutes = require('./routes/announcementRoutes');
 const appointmentRoutes = require('./routes/appointmentRoutes');
 const fixedSalaryRoutes = require('./routes/fixedSalaryRoutes');
 const expenseRoutes = require('./routes/expenseRoutes');
+const subscriptionRoutes = require('./routes/subscriptionRoutes');
 
 // ── App initialisation ────────────────────────
 const app = express();
@@ -113,6 +114,7 @@ app.use('/api/announcements', announcementRoutes);
 app.use('/api/appointments', appointmentRoutes);
 app.use('/api/fixed-salaries', fixedSalaryRoutes);
 app.use('/api/expenses', expenseRoutes);
+app.use('/api/subscription', subscriptionRoutes);
 
 // ── 404 handler ───────────────────────────────
 app.use((_req, res) => {

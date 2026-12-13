@@ -6,6 +6,13 @@ const Session = require('../models/Session');
 const Dentist = require('../models/Dentist');
 const Clinic = require('../models/Clinic');
 const {
+  resolveEffectivePlan,
+  getPlanLimits,
+  buildPlanSummary,
+  CORE_VISIBILITY_KEYS,
+} = require('../config/plans');
+const { assertFeature, sendPlanError } = require('../middleware/planMiddleware');
+const {
   destroyUnreferencedMediaUrls,
   isOwnedPortfolioUploadUrl,
   cleanupUploadedFiles,
@@ -14,6 +21,80 @@ const {
 } = require('../utils/cloudinaryMedia');
 
 const MAX_CASE_IMAGES = 8;
+const MAX_FEATURED_VIDEO_DURATION_SEC = 120;
+const MAX_FEATURED_VIDEO_TOLERANCE_SEC = 122;
+
+function parseOptionalTrimSeconds(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return NaN;
+  return parsed;
+}
+
+function normalizeFeaturedVideo(raw) {
+  return {
+    url: raw?.url || '',
+    publicId: raw?.publicId || '',
+    posterUrl: raw?.posterUrl || '',
+    posterPublicId: raw?.posterPublicId || '',
+    title: raw?.title || '',
+    duration: Number(raw?.duration) || 0,
+    width: Number(raw?.width) || 0,
+    height: Number(raw?.height) || 0,
+    isVisible: raw?.isVisible !== false,
+  };
+}
+
+function buildDefaultVideoPosterUrl(publicId, startOffset = 'auto') {
+  if (!publicId) return '';
+  return cloudinary.url(publicId, {
+    resource_type: 'video',
+    format: 'jpg',
+    transformation: [{ start_offset: startOffset, width: 1280, crop: 'limit', quality: 'auto' }],
+    secure: true,
+  });
+}
+
+function uploadVideoBufferToCloudinary(
+  buffer,
+  folder = 'dentstory/portfolio-videos',
+  trimOptions = {}
+) {
+  const { trimStart = null, trimEnd = null } = trimOptions || {};
+  const hasStart = typeof trimStart === 'number' && Number.isFinite(trimStart) && trimStart > 0;
+  const hasEnd = typeof trimEnd === 'number' && Number.isFinite(trimEnd) && trimEnd > 0;
+
+  const uploadOpts = {
+    resource_type: 'video',
+    folder,
+  };
+
+  if (hasStart || hasEnd) {
+    const startVal = Number((trimStart || 0).toFixed(2));
+    const trimTransform = { start_offset: startVal };
+    if (hasEnd) {
+      trimTransform.end_offset = Number(trimEnd.toFixed(2));
+    }
+    const posterOffset = hasEnd
+      ? Math.max(0, Math.round(startVal + (trimEnd - startVal) / 2))
+      : 'auto';
+    uploadOpts.transformation = [trimTransform];
+    uploadOpts.eager = [{ format: 'jpg', start_offset: posterOffset }];
+  } else {
+    uploadOpts.eager = [{ format: 'jpg', start_offset: 'auto' }];
+  }
+
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      uploadOpts,
+      (err, result) => {
+        if (err) return reject(err);
+        resolve(result);
+      }
+    );
+    stream.end(buffer);
+  });
+}
 const DEFAULT_COVER_THEME = 'clinical-blue';
 const ALLOWED_COVER_THEMES = new Set([
   'clinical-blue',
@@ -35,6 +116,8 @@ const ALLOWED_CARD_STYLES = new Set([
   'clinical-signature',
 ]);
 const DEFAULT_SHOWCASE_STYLE = 'classic';
+const ALLOWED_FONT_STYLES = new Set(['modern', 'editorial', 'classic']);
+const DEFAULT_FONT_STYLE = 'modern';
 const RESERVED_SLUGS = new Set([
   'me',
   'admin',
@@ -387,13 +470,14 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
   const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 12));
   const treatmentTypeFilter = req.query.treatmentType || req.query.category;
+  const beforeAfterOnly = req.query.beforeAfter === 'true' || req.query.beforeAfter === '1';
   const skip = (page - 1) * limit;
 
   const portfolio = await Portfolio.findOne({
     slug: req.params.slug,
   }).populate({
     path: 'dentist_id',
-    select: 'name profilePhoto status',
+    select: 'name profilePhoto status role subscription',
   });
 
   if (!portfolio) {
@@ -459,9 +543,35 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
     });
   }
 
+  if (beforeAfterOnly) {
+    allCases = allCases.filter(
+      (c) =>
+        Boolean(c.beforeImage) &&
+        Boolean(c.afterImage) &&
+        String(c.beforeImage).trim() !== String(c.afterImage).trim(),
+    );
+  }
+
   const totalItems = allCases.length;
   const totalPages = Math.ceil(totalItems / limit) || 1;
   
+  const ownerPlan = resolveEffectivePlan(portfolio.dentist_id);
+  const ownerLimits = getPlanLimits(ownerPlan);
+  const allowPerCaseCardStyle = Boolean(ownerLimits.allowPerCaseCardStyle);
+  const allowCaptionsAndPinning = Boolean(ownerLimits.allowCaseCaptionsAndPinning);
+  const effectiveShowcaseStyle = (ownerLimits.allowedShowcaseStyles || []).includes(portfolio.showcaseStyle)
+    ? portfolio.showcaseStyle
+    : DEFAULT_SHOWCASE_STYLE;
+  const effectiveCoverTheme = (ownerLimits.allowedCoverThemes || []).includes(portfolio.coverTheme)
+    ? portfolio.coverTheme
+    : DEFAULT_COVER_THEME;
+  const effectiveFontStyle =
+    ownerLimits.allowCustomFont && ALLOWED_FONT_STYLES.has(portfolio.fontStyle)
+      ? portfolio.fontStyle
+      : DEFAULT_FONT_STYLE;
+  const effectiveCoverPhoto = ownerLimits.allowCustomCover ? (portfolio.coverPhoto || null) : null;
+  const effectiveHideBranding = ownerLimits.allowHideBranding ? Boolean(portfolio.hideBranding) : false;
+
   const paginatedCases = allCases.slice(skip, skip + limit).map((c) => ({
     _id: c._id,
     title: c.title,
@@ -474,13 +584,25 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
     selectedImages: c.selectedImages,
     publishedAt: c.publishedAt,
     order: c.order,
-    isFeatured: Boolean(c.isFeatured),
-    cardStyle: c.cardStyle || 'inherit',
-    stepLabels: Array.isArray(c.stepLabels) ? c.stepLabels : [],
+    isFeatured: allowCaptionsAndPinning ? Boolean(c.isFeatured) : false,
+    cardStyle: allowPerCaseCardStyle ? (c.cardStyle || 'inherit') : 'inherit',
+    stepLabels: allowCaptionsAndPinning && Array.isArray(c.stepLabels) ? c.stepLabels : [],
   }));
 
-  const visibility = normalizeVisibility(portfolio.visibility, portfolio.showClinicInfo);
+  const rawVisibility = normalizeVisibility(portfolio.visibility, portfolio.showClinicInfo);
+  const coreVisSet = new Set(CORE_VISIBILITY_KEYS);
+  const visibility = ownerLimits.allowAllVisibilityFlags
+    ? rawVisibility
+    : Object.keys(rawVisibility).reduce((acc, key) => {
+        acc[key] = coreVisSet.has(key) ? rawVisibility[key] : true;
+        return acc;
+      }, {});
   const showClinicInfo = visibility.clinicInfo !== false;
+  const canExposeCv = Boolean(ownerLimits.allowCvUpload) && Boolean(visibility.cv);
+  const canExposeVideo =
+    Boolean(ownerLimits.allowPortfolioVideo) &&
+    Boolean(portfolio.featuredVideo?.url) &&
+    portfolio.featuredVideo?.isVisible !== false;
 
   res.json({
     dentist: {
@@ -488,11 +610,28 @@ const getPublicPortfolio = asyncHandler(async (req, res) => {
       profilePhoto: portfolio.dentist_id?.profilePhoto || {},
     },
     slug: portfolio.slug,
-    showcaseStyle: portfolio.showcaseStyle || DEFAULT_SHOWCASE_STYLE,
-    coverPhoto: portfolio.coverPhoto || null,
-    coverTheme: portfolio.coverTheme || DEFAULT_COVER_THEME,
-    cvUrl: visibility.cv ? (portfolio.cvUrl || '') : '',
-    cvFileName: visibility.cv ? (portfolio.cvFileName || '') : '',
+    showcaseStyle: effectiveShowcaseStyle,
+    fontStyle: effectiveFontStyle,
+    allowFlipbook: Boolean(ownerLimits.allowFlipbook),
+    coverPhoto: effectiveCoverPhoto,
+    coverTheme: effectiveCoverTheme,
+    hideBranding: effectiveHideBranding,
+    isPriorityVerified: Boolean(ownerLimits.isPriorityVerified),
+    cvUrl: canExposeCv ? (portfolio.cvUrl || '') : '',
+    cvFileName: canExposeCv ? (portfolio.cvFileName || '') : '',
+    featuredVideo: canExposeVideo
+      ? {
+          url: portfolio.featuredVideo.url,
+          posterUrl:
+            portfolio.featuredVideo.posterUrl ||
+            buildDefaultVideoPosterUrl(portfolio.featuredVideo.publicId),
+          title: portfolio.featuredVideo.title || '',
+          duration: Number(portfolio.featuredVideo.duration) || 0,
+          width: Number(portfolio.featuredVideo.width) || 0,
+          height: Number(portfolio.featuredVideo.height) || 0,
+          isVisible: true,
+        }
+      : null,
     bio: visibility.bio ? (portfolio.bio || '') : '',
     yearsOfExperience: visibility.yearsOfExperience ? (portfolio.yearsOfExperience || 0) : 0,
     services: visibility.specialties ? (portfolio.services || []) : [],
@@ -527,7 +666,7 @@ const getPublicCase = asyncHandler(async (req, res) => {
     slug: req.params.slug,
   }).populate({
     path: 'dentist_id',
-    select: 'name profilePhoto status',
+    select: 'name profilePhoto status role subscription',
   });
 
   if (!portfolio) {
@@ -553,6 +692,14 @@ const getPublicCase = asyncHandler(async (req, res) => {
     throw new Error('Case not found');
   }
 
+  const ownerLimits = getPlanLimits(resolveEffectivePlan(portfolio.dentist_id));
+  const allowPerCaseCardStyle = Boolean(ownerLimits.allowPerCaseCardStyle);
+  const allowCaptionsAndPinning = Boolean(ownerLimits.allowCaseCaptionsAndPinning);
+  const effectiveShowcaseStyle = (ownerLimits.allowedShowcaseStyles || []).includes(portfolio.showcaseStyle)
+    ? portfolio.showcaseStyle
+    : DEFAULT_SHOWCASE_STYLE;
+  const effectiveHideBranding = ownerLimits.allowHideBranding ? Boolean(portfolio.hideBranding) : false;
+
   res.json({
     dentist: {
       name: portfolio.dentist_id?.name || '',
@@ -560,7 +707,8 @@ const getPublicCase = asyncHandler(async (req, res) => {
     },
     slug: portfolio.slug,
     isDraftPreview: isOwnerPreview,
-    showcaseStyle: portfolio.showcaseStyle || DEFAULT_SHOWCASE_STYLE,
+    showcaseStyle: effectiveShowcaseStyle,
+    hideBranding: effectiveHideBranding,
     case: {
       _id: caseItem._id,
       title: caseItem.title,
@@ -573,9 +721,9 @@ const getPublicCase = asyncHandler(async (req, res) => {
       selectedImages: caseItem.selectedImages,
       publishedAt: caseItem.publishedAt,
       order: caseItem.order,
-      isFeatured: Boolean(caseItem.isFeatured),
-      cardStyle: caseItem.cardStyle || 'inherit',
-      stepLabels: Array.isArray(caseItem.stepLabels) ? caseItem.stepLabels : [],
+      isFeatured: allowCaptionsAndPinning ? Boolean(caseItem.isFeatured) : false,
+      cardStyle: allowPerCaseCardStyle ? (caseItem.cardStyle || 'inherit') : 'inherit',
+      stepLabels: allowCaptionsAndPinning && Array.isArray(caseItem.stepLabels) ? caseItem.stepLabels : [],
     },
   });
 });
@@ -661,9 +809,13 @@ const getMyPortfolio = asyncHandler(async (req, res) => {
     coverPhoto: portfolio.coverPhoto || null,
     coverTheme: portfolio.coverTheme || DEFAULT_COVER_THEME,
     showcaseStyle: portfolio.showcaseStyle || DEFAULT_SHOWCASE_STYLE,
+    fontStyle: ALLOWED_FONT_STYLES.has(portfolio.fontStyle) ? portfolio.fontStyle : DEFAULT_FONT_STYLE,
+    hideBranding: Boolean(portfolio.hideBranding),
+    planSummary: buildPlanSummary(req.dentist),
     cvUrl: portfolio.cvUrl || '',
     cvFileName: portfolio.cvFileName || '',
     cvPublicId: portfolio.cvPublicId || '',
+    featuredVideo: normalizeFeaturedVideo(portfolio.featuredVideo),
     showClinicInfo: visibility.clinicInfo !== false,
     visibility,
     publishedCases: paginatedCases,
@@ -740,6 +892,10 @@ const updatePortfolio = asyncHandler(async (req, res) => {
     throw new Error('No portfolio found. Create one first.');
   }
 
+  const effectivePlan = resolveEffectivePlan(req.dentist);
+  const limits = getPlanLimits(effectivePlan);
+  const coreVisSet = new Set(CORE_VISIBILITY_KEYS);
+
   const allowed = [
     'bio', 'yearsOfExperience', 'services',
     'contactEmail', 'contactPhone', 'clinicName', 'clinicAddress',
@@ -753,6 +909,21 @@ const updatePortfolio = asyncHandler(async (req, res) => {
 
   if (req.body.visibility && typeof req.body.visibility === 'object') {
     const currentVis = normalizeVisibility(portfolio.visibility, portfolio.showClinicInfo);
+    if (!limits.allowAllVisibilityFlags) {
+      const triesAdvancedChange = Object.keys(DEFAULT_VISIBILITY).some(
+        (key) =>
+          !coreVisSet.has(key) &&
+          typeof req.body.visibility[key] === 'boolean' &&
+          req.body.visibility[key] !== currentVis[key]
+      );
+      if (triesAdvancedChange) {
+        return sendPlanError(res, {
+          message: 'Granular visibility controls require an active Dentist Pro plan.',
+          feature: 'allowAllVisibilityFlags',
+          requiredPlan: 'pro',
+        });
+      }
+    }
     const updatedVis = { ...currentVis };
     Object.keys(DEFAULT_VISIBILITY).forEach((key) => {
       if (typeof req.body.visibility[key] === 'boolean') {
@@ -785,6 +956,13 @@ const updatePortfolio = asyncHandler(async (req, res) => {
       res.status(400);
       throw new Error('Invalid cover theme preset.');
     }
+    if (!(limits.allowedCoverThemes || []).includes(theme)) {
+      return sendPlanError(res, {
+        message: 'Additional cover themes require an active Dentist Pro plan.',
+        feature: 'allowedCoverThemes',
+        requiredPlan: 'pro',
+      });
+    }
     portfolio.coverTheme = theme;
   }
 
@@ -794,7 +972,42 @@ const updatePortfolio = asyncHandler(async (req, res) => {
       res.status(400);
       throw new Error('Invalid showcase style preset.');
     }
+    if (!(limits.allowedShowcaseStyles || []).includes(style)) {
+      return sendPlanError(res, {
+        message: 'Editorial showcase styles require an active Dentist Pro plan.',
+        feature: 'allowedShowcaseStyles',
+        requiredPlan: 'pro',
+      });
+    }
     portfolio.showcaseStyle = style;
+  }
+
+  if (req.body.fontStyle !== undefined) {
+    const font = typeof req.body.fontStyle === 'string' ? req.body.fontStyle.trim() : '';
+    if (!ALLOWED_FONT_STYLES.has(font)) {
+      res.status(400);
+      throw new Error('Invalid font style preset.');
+    }
+    if (!limits.allowCustomFont && font !== DEFAULT_FONT_STYLE) {
+      return sendPlanError(res, {
+        message: 'Custom portfolio typography requires an active Dentist Pro plan.',
+        feature: 'allowCustomFont',
+        requiredPlan: 'pro',
+      });
+    }
+    portfolio.fontStyle = font;
+  }
+
+  if (req.body.hideBranding !== undefined) {
+    const nextHide = Boolean(req.body.hideBranding);
+    if (nextHide && !limits.allowHideBranding) {
+      return sendPlanError(res, {
+        message: 'Hiding DentStory branding requires an active Dentist Pro plan.',
+        feature: 'allowHideBranding',
+        requiredPlan: 'pro',
+      });
+    }
+    portfolio.hideBranding = nextHide;
   }
 
   const previousCoverPhoto = portfolio.coverPhoto || null;
@@ -836,7 +1049,25 @@ const updateVisibility = asyncHandler(async (req, res) => {
     throw new Error('Visibility object is required.');
   }
 
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  const coreVisSet = new Set(CORE_VISIBILITY_KEYS);
   const currentVis = normalizeVisibility(portfolio.visibility, portfolio.showClinicInfo);
+  if (!limits.allowAllVisibilityFlags) {
+    const triesAdvancedChange = Object.keys(DEFAULT_VISIBILITY).some(
+      (key) =>
+        !coreVisSet.has(key) &&
+        typeof incoming[key] === 'boolean' &&
+        incoming[key] !== currentVis[key]
+    );
+    if (triesAdvancedChange) {
+      return sendPlanError(res, {
+        message: 'Granular visibility controls require an active Dentist Pro plan.',
+        feature: 'allowAllVisibilityFlags',
+        requiredPlan: 'pro',
+      });
+    }
+  }
+
   const updatedVis = { ...currentVis };
 
   Object.keys(DEFAULT_VISIBILITY).forEach((key) => {
@@ -876,6 +1107,15 @@ const updateShowcaseStyle = asyncHandler(async (req, res) => {
     throw new Error('Invalid showcase style preset.');
   }
 
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  if (!(limits.allowedShowcaseStyles || []).includes(style)) {
+    return sendPlanError(res, {
+      message: 'Editorial showcase styles require an active Dentist Pro plan.',
+      feature: 'allowedShowcaseStyles',
+      requiredPlan: 'pro',
+    });
+  }
+
   portfolio.showcaseStyle = style;
   await portfolio.save();
 
@@ -890,6 +1130,18 @@ const updateShowcaseStyle = asyncHandler(async (req, res) => {
  * Saves DB reference first, then cleans up the previous unreferenced cover asset.
  */
 const uploadPortfolioCover = asyncHandler(async (req, res) => {
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  if (!limits.allowCustomCover) {
+    if (req.file) {
+      await cleanupUploadedFiles([req.file]);
+    }
+    return sendPlanError(res, {
+      message: 'Custom cover photo uploads require an active Dentist Pro plan.',
+      feature: 'allowCustomCover',
+      requiredPlan: 'pro',
+    });
+  }
+
   if (!req.file?.path) {
     res.status(400);
     throw new Error('Cover image file is required');
@@ -953,6 +1205,21 @@ const publishCase = asyncHandler(async (req, res) => {
     throw new Error('No portfolio found. Create one first.');
   }
 
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  const publishedCount = (portfolio.publishedCases || []).filter(
+    (c) => c && c.isPublished !== false
+  ).length;
+  if (limits.maxPublishedCases !== null && publishedCount >= limits.maxPublishedCases) {
+    return sendPlanError(res, {
+      code: 'PLAN_LIMIT_REACHED',
+      message: `Your current plan allows up to ${limits.maxPublishedCases} published portfolio cases.`,
+      feature: 'maxPublishedCases',
+      requiredPlan: 'pro',
+      current: publishedCount,
+      limit: limits.maxPublishedCases,
+    });
+  }
+
   const {
     title,
     description,
@@ -976,6 +1243,18 @@ const publishCase = asyncHandler(async (req, res) => {
   );
   const { selectedImages: validatedImages, coverImage: validatedCover } =
     normalizeAndValidateCaseImages(selectedImages, coverImage, allowedUrls, req.dentist._id);
+
+  if (validatedImages.length > limits.maxCaseImages) {
+    return sendPlanError(res, {
+      code: 'PLAN_LIMIT_REACHED',
+      message: `Your current plan allows up to ${limits.maxCaseImages} images per portfolio case.`,
+      feature: 'maxCaseImages',
+      requiredPlan: limits.maxCaseImages < 6 ? 'pro' : 'elite',
+      current: validatedImages.length,
+      limit: limits.maxCaseImages,
+    });
+  }
+
   const { beforeImage: validatedBefore, afterImage: validatedAfter } =
     normalizeAndValidateBeforeAfter(beforeImage, afterImage, validatedImages);
 
@@ -998,6 +1277,13 @@ const publishCase = asyncHandler(async (req, res) => {
 
   const rawCardStyle = typeof req.body.cardStyle === 'string' ? req.body.cardStyle.trim() : 'inherit';
   const validatedCardStyle = ALLOWED_CARD_STYLES.has(rawCardStyle) ? rawCardStyle : 'inherit';
+  if (validatedCardStyle !== 'inherit' && !limits.allowPerCaseCardStyle) {
+    return sendPlanError(res, {
+      message: 'Per-case layout style overrides require an active Dentist Pro plan.',
+      feature: 'allowPerCaseCardStyle',
+      requiredPlan: 'pro',
+    });
+  }
 
   const mappedStepLabels = Array.isArray(req.body.stepLabels)
     ? req.body.stepLabels
@@ -1005,6 +1291,14 @@ const publishCase = asyncHandler(async (req, res) => {
         .map((lbl) => (typeof lbl === 'string' ? lbl.trim().slice(0, 50) : ''))
     : [];
   const validatedStepLabels = mappedStepLabels.some(Boolean) ? mappedStepLabels : [];
+  const requestedFeatured = Boolean(req.body.isFeatured);
+  if ((validatedStepLabels.length > 0 || requestedFeatured) && !limits.allowCaseCaptionsAndPinning) {
+    return sendPlanError(res, {
+      message: 'Per-photo captions and case pinning require an active Dentist Pro plan.',
+      feature: 'allowCaseCaptionsAndPinning',
+      requiredPlan: 'pro',
+    });
+  }
 
   const newCase = {
     session_id: req.body.session_id || new mongoose.Types.ObjectId(),
@@ -1017,6 +1311,7 @@ const publishCase = asyncHandler(async (req, res) => {
     beforeImage: validatedBefore,
     afterImage: validatedAfter,
     order: nextOrder,
+    isFeatured: requestedFeatured,
     cardStyle: validatedCardStyle,
     stepLabels: validatedStepLabels,
     publishedAt: new Date(),
@@ -1044,6 +1339,35 @@ const editCase = asyncHandler(async (req, res) => {
   if (!caseItem) {
     res.status(404);
     throw new Error('Case not found');
+  }
+
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+
+  if (req.body.cardStyle !== undefined) {
+    const rawCardStyle = typeof req.body.cardStyle === 'string' ? req.body.cardStyle.trim() : 'inherit';
+    const nextCardStyle = ALLOWED_CARD_STYLES.has(rawCardStyle) ? rawCardStyle : 'inherit';
+    if (nextCardStyle !== 'inherit' && !limits.allowPerCaseCardStyle) {
+      return sendPlanError(res, {
+        message: 'Per-case layout style overrides require an active Dentist Pro plan.',
+        feature: 'allowPerCaseCardStyle',
+        requiredPlan: 'pro',
+      });
+    }
+  }
+
+  if (req.body.stepLabels !== undefined) {
+    const mappedStepLabels = Array.isArray(req.body.stepLabels)
+      ? req.body.stepLabels
+          .slice(0, 8)
+          .map((lbl) => (typeof lbl === 'string' ? lbl.trim().slice(0, 50) : ''))
+      : [];
+    if (mappedStepLabels.some(Boolean) && !limits.allowCaseCaptionsAndPinning) {
+      return sendPlanError(res, {
+        message: 'Per-photo captions require an active Dentist Pro plan.',
+        feature: 'allowCaseCaptionsAndPinning',
+        requiredPlan: 'pro',
+      });
+    }
   }
 
   if (req.body.title !== undefined) {
@@ -1102,6 +1426,16 @@ const editCase = asyncHandler(async (req, res) => {
         allowedUrls,
         req.dentist._id
       );
+    if (validatedImages.length > limits.maxCaseImages) {
+      return sendPlanError(res, {
+        code: 'PLAN_LIMIT_REACHED',
+        message: `Your current plan allows up to ${limits.maxCaseImages} images per portfolio case.`,
+        feature: 'maxCaseImages',
+        requiredPlan: limits.maxCaseImages < 6 ? 'pro' : 'elite',
+        current: validatedImages.length,
+        limit: limits.maxCaseImages,
+      });
+    }
     caseItem.selectedImages = validatedImages;
     caseItem.coverImage = validatedCover;
   } else if (req.body.coverImage !== undefined) {
@@ -1251,6 +1585,18 @@ const reorderCase = asyncHandler(async (req, res) => {
     throw new Error('Portfolio not found');
   }
 
+  if (
+    !assertFeature(
+      req.dentist,
+      res,
+      'allowCaseCaptionsAndPinning',
+      'pro',
+      'Custom case ordering requires an active Dentist Pro plan.'
+    )
+  ) {
+    return;
+  }
+
   // Ensure array order matches deterministic display order before swapping
   const cases = sortPortfolioCases(portfolio.publishedCases);
 
@@ -1295,6 +1641,18 @@ const reorderCase = asyncHandler(async (req, res) => {
  * Body: { isFeatured: true } (optional; toggles if omitted)
  */
 const toggleFeaturedCase = asyncHandler(async (req, res) => {
+  if (
+    !assertFeature(
+      req.dentist,
+      res,
+      'allowCaseCaptionsAndPinning',
+      'pro',
+      'Pinning featured cases requires an active Dentist Pro plan.'
+    )
+  ) {
+    return;
+  }
+
   const portfolio = await Portfolio.findOne({ dentist_id: req.dentist._id });
   if (!portfolio) {
     res.status(404);
@@ -1332,6 +1690,18 @@ const toggleFeaturedCase = asyncHandler(async (req, res) => {
  * Body: { position: 1 }
  */
 const moveCasePosition = asyncHandler(async (req, res) => {
+  if (
+    !assertFeature(
+      req.dentist,
+      res,
+      'allowCaseCaptionsAndPinning',
+      'pro',
+      'Custom case positioning requires an active Dentist Pro plan.'
+    )
+  ) {
+    return;
+  }
+
   const { position } = req.body;
   const targetPos = parseInt(position, 10);
   if (isNaN(targetPos)) {
@@ -1410,8 +1780,21 @@ const uploadCaseImages = asyncHandler(async (req, res) => {
     throw new Error('At least one image file is required');
   }
 
-  if (req.files.length > MAX_CASE_IMAGES) {
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  const maxAllowed = Math.min(MAX_CASE_IMAGES, limits.maxCaseImages || MAX_CASE_IMAGES);
+
+  if (req.files.length > maxAllowed) {
     await cleanupUploadedFiles(req.files);
+    if (maxAllowed < MAX_CASE_IMAGES) {
+      return sendPlanError(res, {
+        code: 'PLAN_LIMIT_REACHED',
+        message: `Your current plan allows up to ${maxAllowed} images per portfolio case.`,
+        feature: 'maxCaseImages',
+        requiredPlan: maxAllowed < 6 ? 'pro' : 'elite',
+        current: req.files.length,
+        limit: maxAllowed,
+      });
+    }
     res.status(400);
     throw new Error(`Maximum of ${MAX_CASE_IMAGES} images allowed per upload`);
   }
@@ -1438,6 +1821,18 @@ const uploadCaseImages = asyncHandler(async (req, res) => {
  * Saves DB reference first, then cleans up previous CV asset on Cloudinary.
  */
 const uploadPortfolioCv = asyncHandler(async (req, res) => {
+  const limits = getPlanLimits(resolveEffectivePlan(req.dentist));
+  if (!limits.allowCvUpload) {
+    if (req.file) {
+      await cleanupUploadedFiles([req.file]);
+    }
+    return sendPlanError(res, {
+      message: 'CV PDF upload requires an active Dentist Pro plan.',
+      feature: 'allowCvUpload',
+      requiredPlan: 'pro',
+    });
+  }
+
   if (!req.file?.path) {
     res.status(400);
     throw new Error('CV PDF file is required');
@@ -1614,22 +2009,35 @@ async function streamCvPdf(req, res, portfolio) {
 const streamPublicCv = asyncHandler(async (req, res) => {
   const rawSlug = req.params.slug || '';
   const cleanSlug = rawSlug.replace(/\.pdf$/i, '').trim().toLowerCase();
-  const portfolio = await Portfolio.findOne({ slug: cleanSlug });
+  const portfolio = await Portfolio.findOne({ slug: cleanSlug }).populate({
+    path: 'dentist_id',
+    select: 'status role subscription',
+  });
 
   if (!portfolio) {
     res.status(404);
     throw new Error('Portfolio not found');
   }
 
-  if (portfolio.isSuspended) {
+  if (portfolio.isSuspended || portfolio.dentist_id?.status === 'suspended') {
     res.status(404);
     throw new Error('This portfolio is currently suspended');
   }
 
-  const isOwner = req.dentist && String(portfolio.dentist_id) === String(req.dentist._id);
+  const ownerId = portfolio.dentist_id?._id || portfolio.dentist_id;
+  const isOwner = req.dentist && String(ownerId) === String(req.dentist._id);
   if (!portfolio.isPublished && !isOwner) {
     res.status(404);
     throw new Error('Portfolio is not published');
+  }
+
+  const ownerLimits = getPlanLimits(resolveEffectivePlan(portfolio.dentist_id));
+  if (!ownerLimits.allowCvUpload && !isOwner) {
+    return sendPlanError(res, {
+      message: 'Public CV access requires an active Dentist Pro plan.',
+      feature: 'allowCvUpload',
+      requiredPlan: 'pro',
+    });
   }
 
   const visibility = normalizeVisibility(portfolio.visibility, portfolio.showClinicInfo);
@@ -1660,6 +2068,268 @@ const streamOwnerCv = asyncHandler(async (req, res) => {
   await streamCvPdf(req, res, portfolio);
 });
 
+/**
+ * POST /api/portfolio/featured-video
+ * Upload (or replace) a single featured clinical/intro video (MP4/MOV/WebM, max 100 MB raw, trimmed <= 120s).
+ */
+const uploadFeaturedVideo = asyncHandler(async (req, res) => {
+  if (
+    !assertFeature(
+      req.dentist,
+      res,
+      'allowPortfolioVideo',
+      'pro',
+      'Featured video uploads require an active Dentist Pro plan.'
+    )
+  ) {
+    return;
+  }
+
+  if (!req.file?.buffer) {
+    res.status(400);
+    throw new Error('Video file is required');
+  }
+
+  const parsedStart = parseOptionalTrimSeconds(req.body?.trimStart);
+  const parsedEnd = parseOptionalTrimSeconds(req.body?.trimEnd);
+  if (Number.isNaN(parsedStart) || Number.isNaN(parsedEnd)) {
+    res.status(400);
+    throw new Error('Invalid trim start or end time.');
+  }
+  if (parsedEnd !== null) {
+    const preCheckStart = parsedStart ?? 0;
+    if (parsedEnd <= preCheckStart) {
+      res.status(400);
+      throw new Error('Trim end time must be greater than start time.');
+    }
+    if (parsedEnd - preCheckStart > MAX_FEATURED_VIDEO_TOLERANCE_SEC) {
+      res.status(400);
+      throw new Error('Trimmed video duration must be 2 minutes (120 seconds) or less.');
+    }
+  }
+
+  const portfolio = await Portfolio.findOne({ dentist_id: req.dentist._id });
+  if (!portfolio) {
+    res.status(404);
+    throw new Error('No portfolio found. Create one first.');
+  }
+
+  const uploadResult = await uploadVideoBufferToCloudinary(
+    req.file.buffer,
+    'dentstory/portfolio-videos',
+    { trimStart: parsedStart, trimEnd: parsedEnd }
+  );
+
+  const rawDuration = Number(uploadResult?.duration) || 0;
+  const effectiveStart = parsedStart !== null
+    ? (rawDuration > 0 ? Math.min(parsedStart, rawDuration) : parsedStart)
+    : 0;
+  const effectiveEnd = parsedEnd !== null
+    ? (rawDuration > 0 ? Math.min(parsedEnd, rawDuration) : parsedEnd)
+    : rawDuration;
+  const trimmedDuration = effectiveEnd > effectiveStart
+    ? effectiveEnd - effectiveStart
+    : rawDuration;
+
+  if (
+    (parsedEnd !== null && effectiveEnd <= effectiveStart) ||
+    trimmedDuration > MAX_FEATURED_VIDEO_TOLERANCE_SEC
+  ) {
+    if (uploadResult?.public_id) {
+      await safeDestroyAsset(uploadResult.public_id, { resource_type: 'video' });
+    }
+    res.status(400);
+    throw new Error('Video duration must be 2 minutes (120 seconds) or less.');
+  }
+
+  const isTrimApplied =
+    effectiveStart > 0 ||
+    (parsedEnd !== null && (rawDuration === 0 || parsedEnd < rawDuration));
+
+  const previousPublicId = portfolio.featuredVideo?.publicId || '';
+  const previousPosterPublicId = portfolio.featuredVideo?.posterPublicId || '';
+  const newPublicId = uploadResult?.public_id || '';
+  const posterOffset = isTrimApplied
+    ? Math.max(0, Math.round(effectiveStart + trimmedDuration / 2))
+    : 'auto';
+  const derivedPosterUrl =
+    uploadResult?.eager?.[0]?.secure_url ||
+    uploadResult?.eager?.[0]?.url ||
+    buildDefaultVideoPosterUrl(newPublicId, posterOffset);
+
+  const savedDuration = isTrimApplied
+    ? Math.min(MAX_FEATURED_VIDEO_DURATION_SEC, Math.max(1, Math.round(trimmedDuration)))
+    : Math.round(rawDuration * 10) / 10;
+
+  const rawTitle = req.body?.title;
+  const cleanTitle =
+    typeof rawTitle === 'string'
+      ? rawTitle.trim().slice(0, 120)
+      : portfolio.featuredVideo?.title || '';
+
+  const isVisible =
+    req.body?.isVisible !== undefined
+      ? req.body.isVisible === true || req.body.isVisible === 'true'
+      : portfolio.featuredVideo?.isVisible !== false;
+
+  portfolio.featuredVideo = {
+    url: uploadResult?.secure_url || uploadResult?.url || '',
+    publicId: newPublicId,
+    posterUrl: derivedPosterUrl,
+    posterPublicId: '',
+    title: cleanTitle,
+    duration: savedDuration,
+    width: Number(uploadResult?.width) || 0,
+    height: Number(uploadResult?.height) || 0,
+    isVisible,
+  };
+
+  try {
+    await portfolio.save();
+  } catch (saveErr) {
+    if (newPublicId) {
+      await safeDestroyAsset(newPublicId, { resource_type: 'video' });
+    }
+    throw saveErr;
+  }
+
+  if (previousPublicId && previousPublicId !== newPublicId) {
+    await safeDestroyAsset(previousPublicId, { resource_type: 'video' });
+  }
+  if (previousPosterPublicId) {
+    await safeDestroyAsset(previousPosterPublicId, { resource_type: 'image' });
+  }
+
+  res.json({
+    featuredVideo: normalizeFeaturedVideo(portfolio.featuredVideo),
+  });
+});
+
+/**
+ * PATCH /api/portfolio/featured-video
+ * Update featured video title, visibility, or custom cover poster image.
+ */
+const updateFeaturedVideo = asyncHandler(async (req, res) => {
+  if (
+    !assertFeature(
+      req.dentist,
+      res,
+      'allowPortfolioVideo',
+      'pro',
+      'Featured video management requires an active Dentist Pro plan.'
+    )
+  ) {
+    if (req.file) {
+      await cleanupUploadedFiles([req.file]);
+    }
+    return;
+  }
+
+  const portfolio = await Portfolio.findOne({ dentist_id: req.dentist._id });
+  if (!portfolio) {
+    if (req.file) {
+      await cleanupUploadedFiles([req.file]);
+    }
+    res.status(404);
+    throw new Error('No portfolio found. Create one first.');
+  }
+
+  if (!portfolio.featuredVideo?.url) {
+    if (req.file) {
+      await cleanupUploadedFiles([req.file]);
+    }
+    res.status(400);
+    throw new Error('No featured video uploaded yet.');
+  }
+
+  const currentVideo = normalizeFeaturedVideo(portfolio.featuredVideo);
+  const previousPosterPublicId = currentVideo.posterPublicId || '';
+  let nextPosterUrl = currentVideo.posterUrl;
+  let nextPosterPublicId = currentVideo.posterPublicId;
+  let shouldDestroyOldPoster = false;
+
+  if (req.file?.path) {
+    nextPosterUrl = req.file.path;
+    nextPosterPublicId = req.file.filename || extractCloudinaryPublicId(req.file.path) || '';
+    if (previousPosterPublicId && previousPosterPublicId !== nextPosterPublicId) {
+      shouldDestroyOldPoster = true;
+    }
+  } else if (req.body?.resetPoster === true || req.body?.resetPoster === 'true') {
+    nextPosterUrl = buildDefaultVideoPosterUrl(currentVideo.publicId);
+    nextPosterPublicId = '';
+    if (previousPosterPublicId) {
+      shouldDestroyOldPoster = true;
+    }
+  } else if (typeof req.body?.posterUrl === 'string' && req.body.posterUrl.trim()) {
+    nextPosterUrl = req.body.posterUrl.trim();
+  }
+
+  const nextTitle =
+    req.body?.title !== undefined
+      ? String(req.body.title || '').trim().slice(0, 120)
+      : currentVideo.title;
+
+  const nextIsVisible =
+    req.body?.isVisible !== undefined
+      ? req.body.isVisible === true || req.body.isVisible === 'true'
+      : currentVideo.isVisible;
+
+  portfolio.featuredVideo = {
+    ...currentVideo,
+    title: nextTitle,
+    isVisible: nextIsVisible,
+    posterUrl: nextPosterUrl,
+    posterPublicId: nextPosterPublicId,
+  };
+
+  try {
+    await portfolio.save();
+  } catch (saveErr) {
+    if (req.file) {
+      await cleanupUploadedFiles([req.file]);
+    }
+    throw saveErr;
+  }
+
+  if (shouldDestroyOldPoster && previousPosterPublicId) {
+    await safeDestroyAsset(previousPosterPublicId, { resource_type: 'image' });
+  }
+
+  res.json({
+    featuredVideo: normalizeFeaturedVideo(portfolio.featuredVideo),
+  });
+});
+
+/**
+ * DELETE /api/portfolio/featured-video
+ * Remove featured video (and custom cover poster) from portfolio and Cloudinary.
+ */
+const deleteFeaturedVideo = asyncHandler(async (req, res) => {
+  const portfolio = await Portfolio.findOne({ dentist_id: req.dentist._id });
+  if (!portfolio) {
+    res.status(404);
+    throw new Error('No portfolio found');
+  }
+
+  const previousPublicId = portfolio.featuredVideo?.publicId || '';
+  const previousPosterPublicId = portfolio.featuredVideo?.posterPublicId || '';
+
+  portfolio.featuredVideo = normalizeFeaturedVideo(null);
+  await portfolio.save();
+
+  if (previousPublicId) {
+    await safeDestroyAsset(previousPublicId, { resource_type: 'video' });
+  }
+  if (previousPosterPublicId) {
+    await safeDestroyAsset(previousPosterPublicId, { resource_type: 'image' });
+  }
+
+  res.json({
+    message: 'Featured video removed successfully',
+    featuredVideo: normalizeFeaturedVideo(null),
+  });
+});
+
 module.exports = {
   getPublicPortfolio,
   getPublicCase,
@@ -1673,9 +2343,13 @@ module.exports = {
   DEFAULT_SHOWCASE_STYLE,
   DEFAULT_VISIBILITY,
   normalizeVisibility,
+  normalizeFeaturedVideo,
   uploadPortfolioCover,
   uploadPortfolioCv,
   deletePortfolioCv,
+  uploadFeaturedVideo,
+  updateFeaturedVideo,
+  deleteFeaturedVideo,
   streamPublicCv,
   streamOwnerCv,
   streamCvPdf,

@@ -2,6 +2,7 @@ const asyncHandler = require('express-async-handler');
 const Clinic = require('../models/Clinic');
 const FixedSalary = require('../models/FixedSalary');
 const { analyticsCache } = require('../utils/cache');
+const { checkResourceQuota } = require('../middleware/planMiddleware');
 
 // ── Create Clinic ─────────────────────────────
 // POST /api/clinics
@@ -17,6 +18,9 @@ const createClinic = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error('Commission percentage is required');
   }
+
+  const quota = await checkResourceQuota(req.dentist, res, 'clinics');
+  if (!quota.allowed) return;
 
   const clinic = await Clinic.create({
     dentist_id: req.dentist._id,

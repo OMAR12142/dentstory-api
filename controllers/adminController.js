@@ -5,10 +5,61 @@ const Dentist = require('../models/Dentist');
 const Patient = require('../models/Patient');
 const Session = require('../models/Session');
 const Clinic = require('../models/Clinic');
+const Appointment = require('../models/Appointment');
+const Task = require('../models/Task');
+const Expense = require('../models/Expense');
+const FixedSalary = require('../models/FixedSalary');
 const Portfolio = require('../models/Portfolio');
+const { PortfolioCase } = require('../models/PortfolioCase');
 const RefreshToken = require('../models/RefreshToken');
 const { analyticsCache } = require('../utils/cache');
+const { extractCloudinaryPublicId, safeDestroyAsset } = require('../utils/cloudinaryMedia');
 const jwt = require('jsonwebtoken');
+const {
+  FOUNDING_SHOWCASE_SLUGS,
+  PLAN_LIMITS,
+  CYCLE_DAYS,
+  normalizeSubscription,
+  buildPlanSummary,
+} = require('../config/plans');
+const { getDentistUsage } = require('../middleware/planMiddleware');
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizePortfolioSlug(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function parseCustomEndDate(value) {
+  if (!value) return null;
+  const raw = String(value).trim();
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const parsed = new Date(year, month - 1, day, 23, 59, 59, 999);
+    if (
+      parsed.getFullYear() !== year ||
+      parsed.getMonth() !== month - 1 ||
+      parsed.getDate() !== day
+    ) {
+      return null;
+    }
+    return parsed;
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return null;
+  parsed.setHours(23, 59, 59, 999);
+  return parsed;
+}
 
 // ── Auth Helpers (Mirroring authController) ──────────
 const generateAccessToken = (id, role) =>
@@ -34,50 +85,191 @@ const REFRESH_COOKIE_OPTIONS = {
 // @access  Private / Admin
 // ─────────────────────────────────────────────────────────────
 const getPlatformStats = asyncHandler(async (_req, res) => {
-  const [totalDentists, totalPatients, totalSessions, insuranceDistribution] =
-    await Promise.all([
-      Dentist.countDocuments({ role: 'dentist' }),
-      Patient.countDocuments(),
-      Session.countDocuments(),
-      Patient.aggregate([
-        { $group: { _id: '$insuranceCompany', count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-        { $project: { _id: 0, insuranceCompany: '$_id', patientCount: '$count' } },
-      ]),
-    ]);
+  const now = new Date();
+  const activeWindowCond = [
+    { 'subscription.isLifetime': true },
+    {
+      'subscription.status': 'active',
+      $or: [
+        { 'subscription.currentPeriodEnd': null },
+        { 'subscription.currentPeriodEnd': { $exists: false } },
+        { 'subscription.currentPeriodEnd': { $gt: now } },
+      ],
+    },
+  ];
 
-  res.json({ totalDentists, totalPatients, totalSessions, insuranceDistribution });
+  const [
+    totalDentists,
+    totalPatients,
+    totalSessions,
+    insuranceDistribution,
+    pendingSubscriptions,
+    proCount,
+    eliteCount,
+    lifetimeCount,
+    expiredCount,
+    suspendedCount,
+  ] = await Promise.all([
+    Dentist.countDocuments({ role: 'dentist' }),
+    Patient.countDocuments({ isDeleted: { $ne: true } }),
+    Session.countDocuments({ isDeleted: { $ne: true } }),
+    Patient.aggregate([
+      { $match: { isDeleted: { $ne: true } } },
+      { $group: { _id: '$insuranceCompany', count: { $sum: 1 } } },
+      { $sort: { count: -1 } },
+      { $project: { _id: 0, insuranceCompany: '$_id', patientCount: '$count' } },
+    ]),
+    Dentist.countDocuments({ role: 'dentist', 'subscription.status': 'pending_verification' }),
+    Dentist.countDocuments({
+      role: 'dentist',
+      'subscription.plan': 'pro',
+      $or: activeWindowCond,
+    }),
+    Dentist.countDocuments({
+      role: 'dentist',
+      'subscription.plan': 'elite',
+      $or: activeWindowCond,
+    }),
+    Dentist.countDocuments({
+      role: 'dentist',
+      $or: [
+        { 'subscription.isLifetime': true },
+        { 'subscription.isFoundingMember': true },
+      ],
+    }),
+    Dentist.countDocuments({
+      role: 'dentist',
+      'subscription.isLifetime': { $ne: true },
+      'subscription.plan': { $in: ['pro', 'elite'] },
+      $or: [
+        { 'subscription.status': { $in: ['expired', 'past_due'] } },
+        {
+          'subscription.status': 'active',
+          'subscription.currentPeriodEnd': { $lte: now },
+        },
+      ],
+    }),
+    Dentist.countDocuments({ role: 'dentist', status: 'suspended' }),
+  ]);
+
+  const paidSubscriptions = proCount + eliteCount;
+  const starterCount = Math.max(0, totalDentists - paidSubscriptions);
+
+  res.json({
+    totalDentists,
+    totalPatients,
+    totalSessions,
+    insuranceDistribution,
+    pendingSubscriptions,
+    paidSubscriptions,
+    starterCount,
+    proCount,
+    eliteCount,
+    lifetimeCount,
+    expiredCount,
+    suspendedCount,
+  });
 });
 
 // ─────────────────────────────────────────────────────────────
 // @desc    List all dentists with optional search + enriched counts
-// @route   GET /api/admin/dentists?search=keyword
+// @route   GET /api/admin/dentists?search=keyword&plan=pro&subscriptionStatus=pending_verification
 // @access  Private / Admin
 // ─────────────────────────────────────────────────────────────
 const getAllDentists = asyncHandler(async (req, res) => {
-  const { search } = req.query;
+  const { search, plan, subscriptionStatus, filter, status } = req.query;
   const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
   const skip = (page - 1) * limit;
+  const now = new Date();
 
-  const matchStage = { role: 'dentist' };
+  const andConditions = [{ role: 'dentist' }];
 
-  if (search) {
-    const regex = new RegExp(search, 'i');
-    matchStage.$or = [{ name: regex }, { email: regex }];
+  if (search && String(search).trim()) {
+    const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+    andConditions.push({
+      $or: [{ name: regex }, { email: regex }, { phone: regex }],
+    });
   }
+
+  if (status === 'active' || status === 'suspended') {
+    andConditions.push({ status });
+  }
+
+  const effectiveFilter = filter || '';
+
+  if (effectiveFilter === 'pending_verification' || subscriptionStatus === 'pending_verification') {
+    andConditions.push({ 'subscription.status': 'pending_verification' });
+  } else if (subscriptionStatus) {
+    andConditions.push({ 'subscription.status': subscriptionStatus });
+  }
+
+  if (effectiveFilter === 'lifetime') {
+    andConditions.push({
+      $or: [
+        { 'subscription.isLifetime': true },
+        { 'subscription.isFoundingMember': true },
+      ],
+    });
+  } else if (effectiveFilter === 'expired') {
+    andConditions.push({
+      'subscription.isLifetime': { $ne: true },
+      'subscription.plan': { $in: ['pro', 'elite'] },
+      $or: [
+        { 'subscription.status': { $in: ['expired', 'past_due'] } },
+        {
+          'subscription.status': 'active',
+          'subscription.currentPeriodEnd': { $lte: now },
+        },
+      ],
+    });
+  } else if (effectiveFilter === 'suspended') {
+    andConditions.push({ status: 'suspended' });
+  }
+
+  const targetPlan = ['starter', 'pro', 'elite'].includes(effectiveFilter)
+    ? effectiveFilter
+    : plan;
+
+  if (targetPlan && PLAN_LIMITS[targetPlan]) {
+    if (targetPlan === 'starter') {
+      andConditions.push({
+        $or: [
+          { 'subscription.plan': 'starter' },
+          { 'subscription.plan': { $exists: false } },
+          { subscription: { $exists: false } },
+        ],
+      });
+    } else {
+      andConditions.push({ 'subscription.plan': targetPlan });
+    }
+  }
+
+  const matchStage = andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
 
   // Count total matching for pagination metadata
   const totalDentists = await Dentist.countDocuments(matchStage);
 
-  const dentists = await Dentist.aggregate([
+  const rawDentists = await Dentist.aggregate([
     { $match: matchStage },
     { $project: { password: 0, refreshToken: 0, __v: 0 } },
     {
       $lookup: {
         from: 'patients',
-        localField: '_id',
-        foreignField: 'dentist_id',
+        let: { dentistId: '$_id' },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $and: [
+                  { $eq: ['$dentist_id', '$$dentistId'] },
+                  { $ne: ['$isDeleted', true] },
+                ],
+              },
+            },
+          },
+          { $project: { _id: 1 } },
+        ],
         as: '_patients',
       },
     },
@@ -85,8 +277,20 @@ const getAllDentists = asyncHandler(async (req, res) => {
     {
       $lookup: {
         from: 'sessions',
-        localField: '_id',
-        foreignField: 'dentist_id',
+        let: { dentistId: '$_id' },
+        pipeline: [
+          {
+            $match: {
+              $expr: {
+                $and: [
+                  { $eq: ['$dentist_id', '$$dentistId'] },
+                  { $ne: ['$isDeleted', true] },
+                ],
+              },
+            },
+          },
+          { $project: { _id: 1 } },
+        ],
         as: '_sessions',
       },
     },
@@ -97,12 +301,36 @@ const getAllDentists = asyncHandler(async (req, res) => {
     { $limit: limit },
   ]);
 
+  const pageIds = rawDentists.map((d) => d._id);
+  const portfolioCounts = pageIds.length
+    ? await Portfolio.aggregate([
+        { $match: { dentist_id: { $in: pageIds } } },
+        {
+          $project: {
+            _id: 0,
+            dentist_id: 1,
+            caseCount: { $size: { $ifNull: ['$publishedCases', []] } },
+          },
+        },
+      ])
+    : [];
+  const caseCountMap = new Map(
+    portfolioCounts.map((row) => [String(row.dentist_id), Number(row.caseCount) || 0])
+  );
+
+  const dentists = rawDentists.map((d) => ({
+    ...d,
+    portfolioCaseCount: caseCountMap.get(String(d._id)) ?? 0,
+    subscription: normalizeSubscription(d.subscription),
+    planSummary: buildPlanSummary(d),
+  }));
+
   res.json({
     totalDentists,
-    totalPages: Math.ceil(totalDentists / limit),
+    totalPages: Math.max(1, Math.ceil(totalDentists / limit)),
     currentPage: page,
     limit,
-    dentists
+    dentists,
   });
 });
 
@@ -286,7 +514,7 @@ const getDentistProfile = asyncHandler(async (req, res) => {
   }
 
   // Run optimized queries in parallel (Removing full Patients and Recent Sessions)
-  const [patientCount, clinics, earningsByClinic, treatmentBreakdown, totals, portfolio] =
+  const [patientCount, clinics, earningsByClinic, treatmentBreakdown, totals, portfolio, dentistUsage] =
     await Promise.all([
       // 1️⃣  Count of patients belonging to this dentist (Optimized)
       Patient.countDocuments({ dentist_id: id, isDeleted: { $ne: true } }),
@@ -365,24 +593,45 @@ const getDentistProfile = asyncHandler(async (req, res) => {
         },
       ]),
 
-      // 6️⃣  Portfolio Status
-      Portfolio.findOne({ dentist_id: id }).select('slug isPublished isSuspended'),
+      // 6️⃣  Portfolio Status & Usage
+      Portfolio.findOne({ dentist_id: id }).select('slug isPublished isSuspended showcaseStyle coverTheme'),
+      getDentistUsage(id),
     ]);
 
+  const plainDentist = typeof dentist.toObject === 'function' ? dentist.toObject() : dentist;
+  const normalizedSub = normalizeSubscription(plainDentist.subscription);
+  const portfolioCaseCount = Number(dentistUsage?.publishedCases) || 0;
+  const plainPortfolio = portfolio
+    ? {
+        ...(typeof portfolio.toObject === 'function' ? portfolio.toObject() : portfolio),
+        portfolioCaseCount,
+      }
+    : null;
+  const baseStats = totals[0] || {
+    totalRevenue: 0,
+    totalPaid: 0,
+    totalDentistCut: 0,
+    totalOutstanding: 0,
+    sessionCount: 0,
+  };
+
   res.json({
-    dentist,
-    stats: totals[0] || {
-      totalRevenue: 0,
-      totalPaid: 0,
-      totalDentistCut: 0,
-      totalOutstanding: 0,
-      sessionCount: 0,
+    dentist: {
+      ...plainDentist,
+      subscription: normalizedSub,
+    },
+    planSummary: buildPlanSummary(plainDentist),
+    usage: dentistUsage,
+    portfolioCaseCount,
+    stats: {
+      ...baseStats,
+      portfolioCaseCount,
     },
     patientCount,
     clinics,
     earningsByClinic,
     treatmentBreakdown,
-    portfolio,
+    portfolio: plainPortfolio,
   });
 });
 
@@ -479,8 +728,516 @@ const impersonateDentist = asyncHandler(async (req, res) => {
     email: dentist.email,
     role: dentist.role,
     profilePhoto: dentist.profilePhoto,
+    subscription: normalizeSubscription(dentist.subscription),
+    planSummary: buildPlanSummary(dentist),
     accessToken,
     isShadowMode: true,
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// @desc    Update a dentist's subscription (Admin manual InstaPay / Wallet / Grant activation)
+// @route   PATCH /api/admin/dentists/:id/subscription
+// @access  Private / Admin
+// ─────────────────────────────────────────────────────────────
+const ALLOWED_ADMIN_STATUSES = new Set(['active', 'pending_verification', 'past_due', 'canceled', 'expired']);
+const ALLOWED_ADMIN_PROVIDERS = new Set(['none', 'manual_instapay', 'manual_wallet', 'admin_grant']);
+
+const updateDentistSubscription = asyncHandler(async (req, res) => {
+  const dentist = await Dentist.findById(req.params.id);
+  if (!dentist) {
+    res.status(404);
+    throw new Error('Dentist not found');
+  }
+
+  const {
+    action,
+    plan,
+    billingCycle,
+    status,
+    durationDays,
+    customEndDate,
+    renewalMode = 'stack',
+    isLifetime,
+    isFoundingMember,
+    provider,
+    manualReference,
+    notes,
+  } = req.body || {};
+
+  const currentSub = normalizeSubscription(dentist.subscription);
+  const now = new Date();
+  const nextNotes =
+    notes !== undefined
+      ? String(notes || '').trim().slice(0, 500)
+      : currentSub.notes;
+
+  // ── 1. Dedicated Reject Pending Request ──
+  if (action === 'reject_request') {
+    const hasActivePaidWindow =
+      currentSub.isFoundingMember ||
+      currentSub.isLifetime ||
+      (['pro', 'elite'].includes(currentSub.plan) &&
+        currentSub.currentPeriodEnd &&
+        new Date(currentSub.currentPeriodEnd) > now);
+
+    dentist.subscription = {
+      ...currentSub,
+      plan:
+        currentSub.isFoundingMember || currentSub.isLifetime
+          ? 'elite'
+          : hasActivePaidWindow
+            ? currentSub.plan
+            : 'starter',
+      status: 'active',
+      billingCycle: hasActivePaidWindow ? currentSub.billingCycle : 'monthly',
+      requestedPlan: null,
+      requestedCycle: null,
+      requestedCurrency: 'EGP',
+      isLifetime: hasActivePaidWindow ? currentSub.isLifetime : false,
+      isFoundingMember: hasActivePaidWindow ? currentSub.isFoundingMember : false,
+      currentPeriodStart: hasActivePaidWindow ? currentSub.currentPeriodStart : null,
+      currentPeriodEnd: hasActivePaidWindow ? currentSub.currentPeriodEnd : null,
+      provider: hasActivePaidWindow ? currentSub.provider : 'none',
+      manualReference: '',
+      notes: nextNotes,
+      updatedByAdmin: req.dentist._id,
+    };
+
+    await dentist.save({ validateModifiedOnly: true });
+    analyticsCache.invalidateDentist(dentist._id);
+
+    return res.json({
+      _id: dentist._id,
+      name: dentist.name,
+      email: dentist.email,
+      subscription: normalizeSubscription(dentist.subscription),
+      planSummary: buildPlanSummary(dentist),
+      message: 'Pending upgrade request rejected.',
+    });
+  }
+
+  // ── 2. Clean Revoke / Downgrade to Starter ──
+  if (action === 'revoke' || plan === 'starter') {
+    dentist.subscription = {
+      ...currentSub,
+      plan: 'starter',
+      status: 'active',
+      billingCycle: 'monthly',
+      requestedPlan: null,
+      requestedCycle: null,
+      requestedCurrency: 'EGP',
+      isLifetime: false,
+      isFoundingMember: false,
+      currentPeriodStart: null,
+      currentPeriodEnd: null,
+      provider: 'none',
+      manualReference:
+        manualReference !== undefined ? String(manualReference || '').trim().slice(0, 120) : '',
+      notes: nextNotes,
+      updatedByAdmin: req.dentist._id,
+    };
+
+    await dentist.save({ validateModifiedOnly: true });
+    analyticsCache.invalidateDentist(dentist._id);
+
+    return res.json({
+      _id: dentist._id,
+      name: dentist.name,
+      email: dentist.email,
+      subscription: normalizeSubscription(dentist.subscription),
+      planSummary: buildPlanSummary(dentist),
+      message: 'Subscription revoked to starter.',
+    });
+  }
+
+  if (!plan || !PLAN_LIMITS[plan]) {
+    res.status(400);
+    throw new Error('Valid plan ("starter", "pro", or "elite") is required');
+  }
+
+  if (status !== undefined && !ALLOWED_ADMIN_STATUSES.has(status)) {
+    res.status(400);
+    throw new Error('Invalid subscription status');
+  }
+
+  if (!['stack', 'reset'].includes(renewalMode)) {
+    res.status(400);
+    throw new Error('Invalid renewalMode ("stack" or "reset")');
+  }
+
+  const nextStatus = status || 'active';
+  const nextProvider =
+    provider !== undefined && ALLOWED_ADMIN_PROVIDERS.has(provider)
+      ? provider
+      : currentSub.provider !== 'none'
+        ? currentSub.provider
+        : 'admin_grant';
+
+  let nextBillingCycle = billingCycle || currentSub.billingCycle || 'monthly';
+  const nextIsLifetime =
+    typeof isLifetime === 'boolean' ? isLifetime : nextBillingCycle === 'lifetime';
+  let nextFounding = currentSub.isFoundingMember;
+  let nextStart = currentSub.currentPeriodStart;
+  let nextEnd = currentSub.currentPeriodEnd;
+  let nextReqPlan = currentSub.requestedPlan;
+  let nextReqCycle = currentSub.requestedCycle;
+  let nextReqCurrency = currentSub.requestedCurrency;
+
+  if (nextIsLifetime) {
+    nextBillingCycle = 'lifetime';
+    nextStart = currentSub.currentPeriodStart || now;
+    nextEnd = null;
+    nextFounding = typeof isFoundingMember === 'boolean' ? isFoundingMember : true;
+    nextReqPlan = null;
+    nextReqCycle = null;
+    nextReqCurrency = 'EGP';
+  } else {
+    nextFounding = Boolean(isFoundingMember);
+    nextBillingCycle = Object.prototype.hasOwnProperty.call(CYCLE_DAYS, nextBillingCycle)
+      ? nextBillingCycle
+      : 'monthly';
+
+    if (nextStatus === 'active') {
+      const canStackRemainingWindow =
+        renewalMode === 'stack' &&
+        !currentSub.isLifetime &&
+        currentSub.plan === plan &&
+        ['active', 'pending_verification'].includes(currentSub.status) &&
+        currentSub.currentPeriodEnd &&
+        new Date(currentSub.currentPeriodEnd) > now;
+
+      if (customEndDate) {
+        const parsedCustomEnd = parseCustomEndDate(customEndDate);
+        if (!parsedCustomEnd || parsedCustomEnd.getTime() <= now.getTime()) {
+          res.status(400);
+          throw new Error('Custom end date must be a valid future date (YYYY-MM-DD)');
+        }
+        nextStart =
+          canStackRemainingWindow && currentSub.currentPeriodStart
+            ? new Date(currentSub.currentPeriodStart)
+            : now;
+        nextEnd = parsedCustomEnd;
+      } else {
+        const hasCustomDays =
+          durationDays !== undefined && durationDays !== null && durationDays !== '';
+        const parsedDays = Number(durationDays);
+        if (hasCustomDays && (!Number.isFinite(parsedDays) || parsedDays <= 0)) {
+          res.status(400);
+          throw new Error('durationDays must be a positive number');
+        }
+        const days = hasCustomDays ? parsedDays : CYCLE_DAYS[nextBillingCycle] || 30;
+        const periodBase = canStackRemainingWindow ? new Date(currentSub.currentPeriodEnd) : now;
+        nextStart =
+          canStackRemainingWindow && currentSub.currentPeriodStart
+            ? new Date(currentSub.currentPeriodStart)
+            : now;
+        nextEnd = new Date(periodBase.getTime() + days * 86400000);
+      }
+      nextReqPlan = null;
+      nextReqCycle = null;
+      nextReqCurrency = 'EGP';
+    } else if (nextStatus === 'expired' || nextStatus === 'canceled') {
+      nextReqPlan = null;
+      nextReqCycle = null;
+      nextReqCurrency = 'EGP';
+    }
+  }
+
+  const nextPlan = nextIsLifetime || nextFounding ? 'elite' : plan;
+
+  dentist.subscription = {
+    ...currentSub,
+    plan: nextPlan,
+    status: nextIsLifetime ? 'active' : nextStatus,
+    billingCycle: nextBillingCycle,
+    requestedPlan: nextReqPlan,
+    requestedCycle: nextReqCycle,
+    requestedCurrency: nextReqCurrency,
+    isLifetime: nextIsLifetime,
+    isFoundingMember: nextFounding,
+    currentPeriodStart: nextStart,
+    currentPeriodEnd: nextEnd,
+    provider: nextProvider,
+    manualReference:
+      manualReference !== undefined
+        ? String(manualReference || '').trim().slice(0, 120)
+        : currentSub.manualReference,
+    notes: nextNotes,
+    updatedByAdmin: req.dentist._id,
+  };
+
+  await dentist.save({ validateModifiedOnly: true });
+  analyticsCache.invalidateDentist(dentist._id);
+
+  res.json({
+    _id: dentist._id,
+    name: dentist.name,
+    email: dentist.email,
+    subscription: normalizeSubscription(dentist.subscription),
+    planSummary: buildPlanSummary(dentist),
+    message: `Subscription updated to ${plan} (${dentist.subscription.status}).`,
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// @desc    Admin edits a dentist's profile fields & portfolio slug
+// @route   PATCH /api/admin/dentists/:id
+// @access  Private / Admin
+// ─────────────────────────────────────────────────────────────
+const updateDentistByAdmin = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    res.status(400);
+    throw new Error('Invalid dentist ID');
+  }
+
+  const dentist = await Dentist.findById(id).select('-password -refreshToken');
+  if (!dentist) {
+    res.status(404);
+    throw new Error('Dentist not found');
+  }
+
+  const body = req.body || {};
+  const { name, email, phone, specialty } = body;
+  const rawSlug = body.portfolioSlug ?? body.slug ?? body.portfolio?.slug;
+
+  if (name !== undefined) {
+    const trimmedName = String(name).trim();
+    if (!trimmedName) {
+      res.status(400);
+      throw new Error('Name cannot be empty');
+    }
+    dentist.name = trimmedName;
+  }
+
+  if (email !== undefined) {
+    const normalizedEmail = String(email).trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      res.status(400);
+      throw new Error('Valid email address is required');
+    }
+    if (normalizedEmail !== dentist.email) {
+      const existingEmail = await Dentist.findOne({
+        email: normalizedEmail,
+        _id: { $ne: dentist._id },
+      }).select('_id');
+      if (existingEmail) {
+        res.status(409);
+        throw new Error('Email is already registered to another account');
+      }
+      dentist.email = normalizedEmail;
+    }
+  }
+
+  if (phone !== undefined) {
+    dentist.phone = String(phone).trim();
+  }
+
+  if (specialty !== undefined) {
+    dentist.specialty = String(specialty).trim();
+  }
+
+  let updatedPortfolio = await Portfolio.findOne({ dentist_id: dentist._id }).select(
+    'slug isPublished isSuspended showcaseStyle coverTheme'
+  );
+
+  if (rawSlug !== undefined && String(rawSlug).trim() !== '') {
+    const cleanSlug = sanitizePortfolioSlug(rawSlug);
+    if (!cleanSlug || cleanSlug.length < 2) {
+      res.status(400);
+      throw new Error('Portfolio slug must contain at least 2 valid characters (letters, numbers, hyphens)');
+    }
+    const existingSlug = await Portfolio.findOne({
+      slug: cleanSlug,
+      dentist_id: { $ne: dentist._id },
+    }).select('_id');
+    if (existingSlug) {
+      res.status(409);
+      throw new Error('Portfolio slug is already taken by another dentist');
+    }
+    if (updatedPortfolio) {
+      updatedPortfolio.slug = cleanSlug;
+      await updatedPortfolio.save();
+    }
+  }
+
+  await dentist.save({ validateModifiedOnly: true });
+  analyticsCache.invalidateDentist(dentist._id);
+
+  const plainDentist = typeof dentist.toObject === 'function' ? dentist.toObject() : dentist;
+  res.json({
+    dentist: {
+      ...plainDentist,
+      subscription: normalizeSubscription(plainDentist.subscription),
+    },
+    portfolio: updatedPortfolio,
+    message: 'Dentist profile updated successfully.',
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// @desc    Permanently delete a dentist and cascade-delete all data + Cloudinary assets
+// @route   DELETE /api/admin/dentists/:id
+// @access  Private / Admin
+// ─────────────────────────────────────────────────────────────
+const deleteDentistCascade = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    res.status(400);
+    throw new Error('Invalid dentist ID');
+  }
+
+  const dentist = await Dentist.findById(id);
+  if (!dentist) {
+    res.status(404);
+    throw new Error('Dentist not found');
+  }
+
+  if (dentist._id.toString() === req.dentist._id.toString()) {
+    res.status(400);
+    throw new Error('You cannot delete your own admin account');
+  }
+
+  if (dentist.role === 'admin') {
+    res.status(403);
+    throw new Error('Admin accounts cannot be permanently deleted here');
+  }
+
+  const [sessions, portfolio, standaloneCases] = await Promise.all([
+    Session.find({ dentist_id: dentist._id }).select('media_urls').lean(),
+    Portfolio.findOne({ dentist_id: dentist._id }).lean(),
+    PortfolioCase.find({ dentist_id: dentist._id }).lean(),
+  ]);
+
+  const assetDestroyTasks = [];
+  const seenPublicIds = new Set();
+
+  const queueUrl = (url, resourceType) => {
+    const publicId = extractCloudinaryPublicId(url);
+    if (publicId && !seenPublicIds.has(publicId)) {
+      seenPublicIds.add(publicId);
+      assetDestroyTasks.push(safeDestroyAsset(publicId, resourceType ? { resource_type: resourceType } : {}));
+    }
+  };
+
+  const queuePublicId = (publicId, resourceType) => {
+    if (publicId && !seenPublicIds.has(publicId)) {
+      seenPublicIds.add(publicId);
+      assetDestroyTasks.push(safeDestroyAsset(publicId, resourceType ? { resource_type: resourceType } : {}));
+    }
+  };
+
+  if (dentist.profilePhoto?.publicId) {
+    queuePublicId(dentist.profilePhoto.publicId);
+  }
+  if (dentist.profilePhoto?.url) {
+    queueUrl(dentist.profilePhoto.url);
+  }
+
+  for (const s of sessions || []) {
+    for (const url of s.media_urls || []) {
+      queueUrl(url);
+    }
+  }
+
+  if (portfolio) {
+    if (portfolio.cvPublicId) queuePublicId(portfolio.cvPublicId, 'raw');
+    if (portfolio.cvUrl) queueUrl(portfolio.cvUrl, 'raw');
+    if (portfolio.coverPhoto) queueUrl(portfolio.coverPhoto);
+    if (portfolio.featuredVideo?.publicId) {
+      queuePublicId(portfolio.featuredVideo.publicId, 'video');
+    }
+    if (portfolio.featuredVideo?.posterPublicId) {
+      queuePublicId(portfolio.featuredVideo.posterPublicId, 'image');
+    }
+    for (const c of portfolio.publishedCases || []) {
+      if (c.coverImage) queueUrl(c.coverImage);
+      if (c.beforeImage) queueUrl(c.beforeImage);
+      if (c.afterImage) queueUrl(c.afterImage);
+      for (const url of c.selectedImages || []) {
+        queueUrl(url);
+      }
+    }
+  }
+
+  for (const sc of standaloneCases || []) {
+    if (sc.coverImage) queueUrl(sc.coverImage);
+    if (sc.beforeImage) queueUrl(sc.beforeImage);
+    if (sc.afterImage) queueUrl(sc.afterImage);
+    for (const url of sc.selectedImages || []) {
+      queueUrl(url);
+    }
+  }
+
+  await Promise.allSettled(assetDestroyTasks);
+
+  await Promise.all([
+    Clinic.deleteMany({ dentist_id: dentist._id }),
+    Patient.deleteMany({ dentist_id: dentist._id }),
+    Session.deleteMany({ dentist_id: dentist._id }),
+    Appointment.deleteMany({ dentist_id: dentist._id }),
+    Task.deleteMany({ dentist_id: dentist._id }),
+    Expense.deleteMany({ dentist_id: dentist._id }),
+    FixedSalary.deleteMany({ dentist_id: dentist._id }),
+    Portfolio.deleteMany({ dentist_id: dentist._id }),
+    PortfolioCase.deleteMany({ dentist_id: dentist._id }),
+    RefreshToken.deleteMany({ dentistId: dentist._id }),
+    Dentist.deleteOne({ _id: dentist._id }),
+  ]);
+
+  analyticsCache.invalidateDentist(dentist._id);
+
+  res.json({
+    _id: dentist._id,
+    deleted: true,
+    destroyedMediaCount: seenPublicIds.size,
+    message: `Dentist ${dentist.name} and all associated records were permanently deleted.`,
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// @desc    Flag the 4 featured showcase doctors as Founding / Lifetime Elite
+// @route   POST /api/admin/seed-founding-doctors
+// @access  Private / Admin
+// ─────────────────────────────────────────────────────────────
+const seedFoundingDoctors = asyncHandler(async (req, res) => {
+  const portfolios = await Portfolio.find({
+    slug: { $in: FOUNDING_SHOWCASE_SLUGS },
+  }).select('slug dentist_id');
+
+  const now = new Date();
+  const updatedSlugs = [];
+
+  for (const portfolio of portfolios) {
+    const dentist = await Dentist.findById(portfolio.dentist_id);
+    if (!dentist) continue;
+
+    const currentSub = normalizeSubscription(dentist.subscription);
+    dentist.subscription = {
+      ...currentSub,
+      plan: 'elite',
+      status: 'active',
+      billingCycle: 'lifetime',
+      requestedPlan: null,
+      requestedCycle: null,
+      isLifetime: true,
+      isFoundingMember: true,
+      currentPeriodStart: currentSub.currentPeriodStart || now,
+      currentPeriodEnd: null,
+      provider: 'admin_grant',
+      notes: currentSub.notes || 'Founding Showcase Doctor — Lifetime Access',
+      updatedByAdmin: req.dentist._id,
+    };
+
+    await dentist.save({ validateModifiedOnly: true });
+    analyticsCache.invalidateDentist(dentist._id);
+    updatedSlugs.push(portfolio.slug);
+  }
+
+  res.json({
+    updatedCount: updatedSlugs.length,
+    slugs: updatedSlugs,
   });
 });
 
@@ -514,7 +1271,11 @@ module.exports = {
   toggleDentistStatus,
   getRevenueStats,
   getDentistProfile,
+  updateDentistByAdmin,
+  deleteDentistCascade,
   resetDentistPassword,
   impersonateDentist,
   togglePortfolioSuspension,
+  updateDentistSubscription,
+  seedFoundingDoctors,
 };

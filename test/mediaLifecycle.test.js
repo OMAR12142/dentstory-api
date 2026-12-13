@@ -383,6 +383,7 @@ function resetFixture() {
     email: 'media@example.com',
     role: 'dentist',
     status: 'active',
+    subscription: { plan: 'elite', status: 'active', billingCycle: 'lifetime', isLifetime: true },
   });
 
   dentists.set(String(SUSPENDED_DENTIST_ID), {
@@ -1235,6 +1236,7 @@ test('10. Smart slug fallback (Arabic names), custom slug validation, clinic aut
     email: 'ahmed@example.com',
     role: 'dentist',
     status: 'active',
+    subscription: { plan: 'elite', status: 'active', billingCycle: 'lifetime', isLifetime: true },
   });
   dentists.set(String(ARABIC_DOC_2), {
     _id: ARABIC_DOC_2,
@@ -1242,6 +1244,7 @@ test('10. Smart slug fallback (Arabic names), custom slug validation, clinic aut
     email: 'sara@example.com',
     role: 'dentist',
     status: 'active',
+    subscription: { plan: 'elite', status: 'active', billingCycle: 'lifetime', isLifetime: true },
   });
   clinics.set(String(ARABIC_CLINIC_ID), {
     _id: ARABIC_CLINIC_ID,
@@ -1353,6 +1356,7 @@ test('11. Owner Draft Preview: active owner can preview unpublished portfolio & 
     email: 'other@example.com',
     role: 'dentist',
     status: 'active',
+    subscription: { plan: 'elite', status: 'active', billingCycle: 'lifetime', isLifetime: true },
   });
 
   const ownerToken = signToken(DENTIST_ID);

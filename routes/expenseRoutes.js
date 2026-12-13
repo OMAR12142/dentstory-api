@@ -9,8 +9,10 @@ const {
 } = require('../controllers/expenseController');
 
 const { protect } = require('../middleware/authMiddleware');
+const { requireFeature } = require('../middleware/planMiddleware');
 
 router.use(protect); // All expense routes require authentication
+router.use(requireFeature('allowFinancialAnalytics', 'pro'));
 
 router.get('/summary', getExpenseSummary); // Must be before /:id
 router.route('/')

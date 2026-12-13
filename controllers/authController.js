@@ -3,7 +3,22 @@ const asyncHandler = require('express-async-handler');
 const Dentist = require('../models/Dentist');
 const RefreshToken = require('../models/RefreshToken');
 const { OAuth2Client } = require('google-auth-library');
+const { normalizeSubscription, buildPlanSummary } = require('../config/plans');
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID?.trim());
+
+const formatAuthDentist = (dentist, extra = {}) => ({
+  _id: dentist._id,
+  name: dentist.name,
+  email: dentist.email,
+  phone: dentist.phone,
+  role: dentist.role,
+  status: dentist.status,
+  profilePhoto: dentist.profilePhoto,
+  hasCompletedOnboarding: dentist.hasCompletedOnboarding,
+  subscription: normalizeSubscription(dentist.subscription),
+  planSummary: buildPlanSummary(dentist),
+  ...extra,
+});
 
 // ── Helpers ───────────────────────────────────
 const generateAccessToken = (id, role) =>
@@ -57,16 +72,7 @@ const register = asyncHandler(async (req, res) => {
 
   res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTIONS);
 
-  res.status(201).json({
-    _id: dentist._id,
-    name: dentist.name,
-    email: dentist.email,
-    phone: dentist.phone,
-    role: dentist.role,
-    profilePhoto: dentist.profilePhoto,
-    hasCompletedOnboarding: dentist.hasCompletedOnboarding,
-    accessToken,
-  });
+  res.status(201).json(formatAuthDentist(dentist, { accessToken }));
 });
 
 // ── Login ─────────────────────────────────────
@@ -113,16 +119,7 @@ const login = asyncHandler(async (req, res) => {
 
   res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTIONS);
 
-  res.json({
-    _id: dentist._id,
-    name: dentist.name,
-    email: dentist.email,
-    phone: dentist.phone,
-    role: dentist.role,
-    profilePhoto: dentist.profilePhoto,
-    hasCompletedOnboarding: dentist.hasCompletedOnboarding,
-    accessToken,
-  });
+  res.json(formatAuthDentist(dentist, { accessToken }));
 });
 
 // ── Refresh Token ─────────────────────────────
@@ -237,16 +234,7 @@ const getMe = asyncHandler(async (req, res) => {
     throw new Error('User not found');
   }
 
-  res.json({
-    _id: dentist._id,
-    name: dentist.name,
-    email: dentist.email,
-    phone: dentist.phone,
-    role: dentist.role,
-    status: dentist.status,
-    profilePhoto: dentist.profilePhoto,
-    hasCompletedOnboarding: dentist.hasCompletedOnboarding,
-  });
+  res.json(formatAuthDentist(dentist));
 });
 
 // ── Update Profile ────────────────────────────
@@ -268,15 +256,7 @@ const updateProfile = asyncHandler(async (req, res) => {
   const { analyticsCache } = require('../utils/cache');
   analyticsCache.del(`prof_${dentist._id}`);
 
-  res.json({
-    _id: updatedDentist._id,
-    name: updatedDentist.name,
-    email: updatedDentist.email,
-    phone: updatedDentist.phone,
-    role: updatedDentist.role,
-    profilePhoto: updatedDentist.profilePhoto,
-    hasCompletedOnboarding: updatedDentist.hasCompletedOnboarding,
-  });
+  res.json(formatAuthDentist(updatedDentist));
 });
 
 // ── Update Password ───────────────────────────
@@ -365,15 +345,7 @@ const uploadPhoto = asyncHandler(async (req, res) => {
   const { analyticsCache } = require('../utils/cache');
   analyticsCache.del(`prof_${dentist._id}`);
 
-  res.json({
-    _id: dentist._id,
-    name: dentist.name,
-    email: dentist.email,
-    phone: dentist.phone,
-    role: dentist.role,
-    profilePhoto: dentist.profilePhoto,
-    hasCompletedOnboarding: dentist.hasCompletedOnboarding,
-  });
+  res.json(formatAuthDentist(dentist));
 });
 
 // ── Remove Profile Photo ──────────────────────
@@ -486,16 +458,7 @@ const googleLogin = asyncHandler(async (req, res) => {
 
   res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTIONS);
 
-  res.status(200).json({
-    _id: dentist._id,
-    name: dentist.name,
-    email: dentist.email,
-    phone: dentist.phone,
-    role: dentist.role,
-    profilePhoto: dentist.profilePhoto,
-    hasCompletedOnboarding: dentist.hasCompletedOnboarding,
-    accessToken,
-  });
+  res.status(200).json(formatAuthDentist(dentist, { accessToken }));
 });
 
 // ── Complete Onboarding ───────────────────────

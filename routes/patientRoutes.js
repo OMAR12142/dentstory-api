@@ -35,20 +35,26 @@ const patientSchema = z.object({
   commission_percentage: z.coerce.number().min(0).max(100).optional(),
 });
 
-const bulkPatientSchema = z.array(
+const bulkPatientItemSchema = z.object({
+  name: z.string().min(1, 'Patient name is required'),
+  age: z.coerce.number().int().min(0).optional(),
+  dateOfBirth: z.string().or(z.date()).optional().nullable(),
+  phone: z.string().optional(),
+  phone2: z.string().optional(),
+  address: z.string().optional(),
+  job: z.string().optional(),
+  status: z.enum(['Active', 'On-Hold', 'Completed', 'Dropped']).optional().default('Active'),
+  insuranceCompany: z.string().optional(),
+  clinic_id: z.string().optional(), // Clinic is explicitly optional in bulk
+});
+
+const bulkPatientSchema = z.union([
+  z.array(bulkPatientItemSchema),
   z.object({
-    name: z.string().min(1, 'Patient name is required'),
-    age: z.coerce.number().int().min(0).optional(),
-    dateOfBirth: z.string().or(z.date()).optional().nullable(),
-    phone: z.string().optional(),
-    phone2: z.string().optional(),
-    address: z.string().optional(),
-    job: z.string().optional(),
-    status: z.enum(['Active', 'On-Hold', 'Completed', 'Dropped']).optional().default('Active'),
-    insuranceCompany: z.string().optional(),
-    clinic_id: z.string().optional(), // Clinic is explicitly optional in bulk
-  })
-);
+    patients: z.array(bulkPatientItemSchema),
+    defaultClinicId: z.string().optional().nullable(),
+  }),
+]);
 
 // ── Routes (all protected) ────────────────────
 router.use(protect);

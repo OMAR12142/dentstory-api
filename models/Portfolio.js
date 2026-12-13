@@ -102,10 +102,19 @@ const portfolioSchema = new mongoose.Schema(
       type: String,
       default: 'clinical-blue',
     },
+    hideBranding: {
+      type: Boolean,
+      default: false,
+    },
     showcaseStyle: {
       type: String,
       enum: ['classic', 'surgical-filmstrip', 'radiograph-split', 'clinical-signature'],
       default: 'classic',
+    },
+    fontStyle: {
+      type: String,
+      enum: ['modern', 'editorial', 'classic'],
+      default: 'modern',
     },
     cvUrl: {
       type: String,
@@ -118,6 +127,17 @@ const portfolioSchema = new mongoose.Schema(
     cvFileName: {
       type: String,
       default: '',
+    },
+    featuredVideo: {
+      url: { type: String, trim: true, default: '' },
+      publicId: { type: String, trim: true, default: '' },
+      posterUrl: { type: String, trim: true, default: '' },
+      posterPublicId: { type: String, trim: true, default: '' },
+      title: { type: String, trim: true, maxlength: 120, default: '' },
+      duration: { type: Number, default: 0 },
+      width: { type: Number, default: 0 },
+      height: { type: Number, default: 0 },
+      isVisible: { type: Boolean, default: true },
     },
     bio: {
       type: String,
